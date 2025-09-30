@@ -52,11 +52,11 @@ func TestOTLPWriter_EnvironmentVariables(t *testing.T) {
 		{
 			name: "protocol from env",
 			envVars: map[string]string{
-				"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL": "http/protobuf",
+				"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
 			},
 			writer: &OTLPWriter{},
 			expected: &OTLPWriter{
-				Protocol: "http/protobuf",
+				Protocol: "grpc",
 			},
 		},
 		{

@@ -64,6 +64,10 @@ func TestTelemetryWriteSpan(t *testing.T) {
 		ServiceName:  "test-service",
 	}
 
+	// Provision to set defaults including WAL path
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
+
 	writer, err := w.OpenWriter()
 	require.NoError(t, err)
 	defer writer.Close()
@@ -134,6 +138,9 @@ func TestTelemetryBatchExportSpans(t *testing.T) {
 		BatchSize:    5,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
 	}
+
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
 
 	writer, err := w.OpenWriter()
 	require.NoError(t, err)
@@ -213,6 +220,9 @@ func TestTelemetryErrorRecording(t *testing.T) {
 		MaxRetries:   0, // No retries for this test
 	}
 
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
+
 	writer, err := w.OpenWriter()
 	require.NoError(t, err)
 	defer writer.Close()
@@ -274,6 +284,9 @@ func TestTelemetryMetrics(t *testing.T) {
 		BatchSize:    2,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
 	}
+
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
 
 	writer, err := w.OpenWriter()
 	require.NoError(t, err)
@@ -339,6 +352,9 @@ func TestTelemetryTraceContextPropagation(t *testing.T) {
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
 		Timeout:      caddy.Duration(5 * time.Second), // Set explicit timeout
 	}
+
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
 
 	writer, err := w.OpenWriter()
 	require.NoError(t, err)
@@ -414,7 +430,11 @@ func TestTelemetryDroppedLogsMetric(t *testing.T) {
 		BatchTimeout: caddy.Duration(5 * time.Second), // Long timeout to avoid batch sends
 	}
 
-	_, err := w.OpenWriter()
+	// Provision to set defaults including WAL path
+	err := w.Provision(caddy.Context{})
+	require.NoError(t, err)
+
+	_, err = w.OpenWriter()
 	require.NoError(t, err)
 
 	// Skip the dropped logs test for now since we can't easily access internal fields

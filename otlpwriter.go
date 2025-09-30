@@ -2,6 +2,7 @@
 package otlplogs
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -9,17 +10,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -30,131 +29,79 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
-	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	_ "google.golang.org/grpc/encoding/gzip" // Register gzip compressor
 	"google.golang.org/grpc/metadata"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 )
 
-var (
-	// globalWriters holds singleton instances of OTLP writers
-	globalWriters   = make(map[string]*globalOTLPWriter)
-	globalWritersMu sync.RWMutex
-)
-
-// globalOTLPWriter wraps the actual writer with reference counting
-type globalOTLPWriter struct {
-	*actualOTLPWriter
-	refCount int
-}
-
 func init() {
 	caddy.RegisterModule(OTLPWriter{})
-	
-	// Configure global text map propagator with W3C Trace Context and Baggage
+
+	// Configure global text map propagator
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
 }
 
-// OTLPWriter implements a Caddy log writer configuration that sends logs via OTLP.
+// OTLPWriter is an OTLP writer with WAL support for reliability
 type OTLPWriter struct {
-	// Endpoint is the OTLP endpoint URL.
-	Endpoint string `json:"endpoint,omitempty"`
+	// Basic configuration
+	Endpoint    string            `json:"endpoint,omitempty"`
+	Protocol    string            `json:"protocol,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	Timeout     caddy.Duration    `json:"timeout,omitempty"`
+	Insecure    bool              `json:"insecure,omitempty"`
+	ServiceName string            `json:"service_name,omitempty"`
 
-	// Protocol specifies the OTLP transport protocol (grpc or http/protobuf).
-	Protocol string `json:"protocol,omitempty"`
-
-	// Headers are additional headers to send with each request.
-	Headers map[string]string `json:"headers,omitempty"`
-
-	// Timeout for export operations.
-	Timeout caddy.Duration `json:"timeout,omitempty"`
-
-	// Insecure disables TLS verification when true.
-	Insecure bool `json:"insecure,omitempty"`
-
-	// ServiceName sets the service.name resource attribute.
-	ServiceName string `json:"service_name,omitempty"`
-
-	// ResourceAttributes are additional resource attributes.
+	// Resource attributes
 	ResourceAttributes map[string]string `json:"resource_attributes,omitempty"`
 
-	// BatchSize is the number of logs to batch before sending.
-	BatchSize int `json:"batch_size,omitempty"`
-
-	// BatchTimeout is the maximum time to wait before sending a batch.
+	// WAL configuration
+	WALPath      string         `json:"wal_path,omitempty"`
+	BatchSize    int            `json:"batch_size,omitempty"`
 	BatchTimeout caddy.Duration `json:"batch_timeout,omitempty"`
 
-	// MaxRetries is the maximum number of retry attempts for failed exports.
-	MaxRetries int `json:"max_retries,omitempty"`
-
-	// RetryDelay is the initial delay between retry attempts.
+	// Retry configuration
+	MaxRetries int            `json:"max_retries,omitempty"`
 	RetryDelay caddy.Duration `json:"retry_delay,omitempty"`
 
-	// Debug enables verbose debug logging for troubleshooting.
-	Debug bool `json:"debug,omitempty"`
+	// TLS
+	CACert     string `json:"ca_cert,omitempty"`
+	ClientCert string `json:"client_cert,omitempty"`
+	ClientKey  string `json:"client_key,omitempty"`
 
-	// Compression specifies the compression type (gzip or none).
+	// Compression
 	Compression string `json:"compression,omitempty"`
 
-	// CACert is the path to CA certificate for TLS verification.
-	CACert string `json:"ca_cert,omitempty"`
+	// Debug
+	Debug bool `json:"debug,omitempty"`
 
-	// ClientCert is the path to client certificate for mTLS.
-	ClientCert string `json:"client_cert,omitempty"`
-
-	// ClientKey is the path to client key for mTLS.
-	ClientKey string `json:"client_key,omitempty"`
-	
-	// SwarmMode configures behavior when running in Docker Swarm mode.
-	// Options: "disabled" (default), "replica" (only first replica writes), 
-	// "hash" (consistent hash routing), "active" (all replicas write)
-	SwarmMode string `json:"swarm_mode,omitempty"`
-
-	key string // computed key for singleton lookup
-	
-	// swarmInfo holds detected swarm environment information
-	swarmInfo *swarmEnvironment
+	writer *otlpWriter
 }
 
-// swarmEnvironment contains Docker Swarm environment details
-type swarmEnvironment struct {
-	NodeID      string
-	ServiceName string
-	TaskSlot    string
-	TaskID      string
-	IsSwarmMode bool
-}
-
-// actualOTLPWriter is the actual implementation that handles OTLP export
-type actualOTLPWriter struct {
-	logger       *zap.Logger
+// otlpWriter handles the actual log writing with WAL
+type otlpWriter struct {
+	config       OTLPWriter
 	resource     *resourcepb.Resource
 	grpcConn     *grpc.ClientConn
 	grpcClient   collectorlogspb.LogsServiceClient
-	httpClient   *http.Client
-	httpEndpoint string
-	
-	// Configuration (copied from OTLPWriter during provisioning)
-	config OTLPWriter
-	
-	// Simple batching
-	mu           sync.Mutex
-	logsBatch    []*logspb.LogRecord
-	sendCh       chan []*logspb.LogRecord
-	stopCh       chan struct{}
-	workerDone   chan struct{}
-	closed       bool
-	
-	// Stats
-	failedBatches int64
-	sentBatches   int64
-	
+
+	// WAL
+	walFile *os.File
+	walMu   sync.Mutex
+	walPath string
+
+	// Batching
+	mu      sync.Mutex
+	batch   []*logspb.LogRecord
+	batchCh chan struct{}
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
+	closed  bool
+
 	// Telemetry
 	tracer         trace.Tracer
 	meter          metric.Meter
@@ -174,7 +121,7 @@ var (
 	_ caddy.CleanerUpper    = (*OTLPWriter)(nil)
 )
 
-// CaddyModule returns the Caddy module information.
+// CaddyModule returns the Caddy module information
 func (OTLPWriter) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "caddy.logging.writers.otlp",
@@ -182,9 +129,19 @@ func (OTLPWriter) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-// Provision sets up the OTLP writer.
+// String returns a string representation of the writer
+func (w *OTLPWriter) String() string {
+	return fmt.Sprintf("otlp writer to %s via %s", w.Endpoint, w.Protocol)
+}
+
+// WriterKey returns a unique key for this writer configuration
+func (w *OTLPWriter) WriterKey() string {
+	return fmt.Sprintf("otlp:%s:%s", w.Protocol, w.Endpoint)
+}
+
+// Provision sets up the writer
 func (w *OTLPWriter) Provision(ctx caddy.Context) error {
-	// Apply environment variables if not set
+	// Apply environment variables
 	if w.Endpoint == "" {
 		if ep := os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"); ep != "" {
 			w.Endpoint = ep
@@ -194,9 +151,7 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 	}
 
 	if w.Protocol == "" {
-		if proto := os.Getenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"); proto != "" {
-			w.Protocol = proto
-		} else if proto := os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"); proto != "" {
+		if proto := os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL"); proto != "" {
 			w.Protocol = proto
 		} else {
 			w.Protocol = "grpc"
@@ -215,7 +170,7 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 			}
 		}
 	}
-	
+
 	// Set defaults
 	if w.Timeout == 0 {
 		w.Timeout = caddy.Duration(10 * time.Second)
@@ -239,9 +194,11 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 	if w.RetryDelay == 0 {
 		w.RetryDelay = caddy.Duration(1 * time.Second)
 	}
+	if w.WALPath == "" {
+		w.WALPath = filepath.Join(os.TempDir(), "caddy-otlp-wal")
+	}
 
 	// Apply insecure setting from environment if not explicitly set
-	// Note: In Caddy config, false is the zero value, so we need to check if it was explicitly set
 	if !w.Insecure {
 		if insecure := os.Getenv("OTEL_EXPORTER_OTLP_LOGS_INSECURE"); insecure == "true" {
 			w.Insecure = true
@@ -308,806 +265,58 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 
 	// Validate protocol
 	switch strings.ToLower(w.Protocol) {
-	case "grpc", "http/protobuf", "http":
-		// Valid protocols
+	case "grpc":
+		// Valid
 	default:
-		return fmt.Errorf("unsupported protocol: %s (supported: grpc, http/protobuf)", w.Protocol)
+		return fmt.Errorf("unsupported protocol: %s (only grpc supported)", w.Protocol)
 	}
-	
-	// Detect Docker Swarm environment
-	w.detectSwarmEnvironment()
-	
-	// Set default swarm mode if not specified
-	if w.SwarmMode == "" {
-		w.SwarmMode = "disabled"
-	}
-	
-	// Validate swarm mode
-	switch strings.ToLower(w.SwarmMode) {
-	case "disabled", "replica", "hash", "active":
-		// Valid modes
-	default:
-		return fmt.Errorf("unsupported swarm_mode: %s (supported: disabled, replica, hash, active)", w.SwarmMode)
-	}
-
-	// Compute the key for singleton lookup
-	w.key = w.WriterKey()
 
 	return nil
 }
 
-// OpenWriter returns a write closer that writes to the OTLP endpoint.
-func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
-	// In replica mode, only slot 1 writes; others get a no-op writer
-	if w.swarmInfo != nil && w.swarmInfo.IsSwarmMode && 
-		strings.ToLower(w.SwarmMode) == "replica" && w.swarmInfo.TaskSlot != "1" {
-		// Important to log when using no-op writer
-		fmt.Fprintf(os.Stderr, "[INFO OTLP] Swarm replica mode: slot %s using no-op writer (only slot 1 sends logs)\n", w.swarmInfo.TaskSlot)
-		return &noOpWriteCloser{}, nil
-	}
-	
-	globalWritersMu.Lock()
-	defer globalWritersMu.Unlock()
-
-	// Check if we already have a writer for this key
-	gw, exists := globalWriters[w.key]
-	if exists {
-		gw.refCount++
-		// Log singleton reuse at info level for visibility
-		gw.infof("reusing existing OTLP writer: endpoint=%s, refcount=%d", w.Endpoint, gw.refCount)
-		return &otlpWriteCloser{actualWriter: gw.actualOTLPWriter, key: w.key}, nil
-	}
-
-	// Create a new actual writer
-	aw := &actualOTLPWriter{
-		config: *w,
-	}
-
-	// Initialize the actual writer
-	if err := aw.init(); err != nil {
-		return nil, fmt.Errorf("failed to initialize OTLP writer: %w", err)
-	}
-
-	// Store in global map
-	gw = &globalOTLPWriter{
-		actualOTLPWriter: aw,
-		refCount:         1,
-	}
-	globalWriters[w.key] = gw
-
-	// Log creation at info level for visibility
-	aw.infof("created new OTLP writer: endpoint=%s, protocol=%s, service=%s", w.Endpoint, w.Protocol, w.ServiceName)
-	if w.swarmInfo != nil && w.swarmInfo.IsSwarmMode {
-		aw.infof("swarm mode enabled: mode=%s, node=%s, slot=%s", w.SwarmMode, w.swarmInfo.NodeID, w.swarmInfo.TaskSlot)
-	}
-
-	return &otlpWriteCloser{actualWriter: aw, key: w.key}, nil
-}
-
-// Cleanup cleans up resources but doesn't affect the singleton writers.
+// Cleanup cleans up resources
 func (w *OTLPWriter) Cleanup() error {
-	// The actual cleanup happens when the last WriteCloser is closed
+	// The actual cleanup happens when the WriteCloser is closed
 	return nil
 }
 
-// WriterKey returns a unique key for this writer configuration.
-func (w *OTLPWriter) WriterKey() string {
-	baseKey := fmt.Sprintf("otlp:%s:%s", w.Protocol, w.Endpoint)
-	
-	// If not in swarm mode or swarm detection not enabled, return base key
-	if w.swarmInfo == nil || !w.swarmInfo.IsSwarmMode || w.SwarmMode == "disabled" {
-		return baseKey
-	}
-	
-	// Adjust key based on swarm mode strategy
-	switch strings.ToLower(w.SwarmMode) {
-	case "replica":
-		// Only slot 1 gets the base key, others get a readonly key
-		if w.swarmInfo.TaskSlot == "1" {
-			return baseKey
-		}
-		return fmt.Sprintf("%s:readonly:slot:%s", baseKey, w.swarmInfo.TaskSlot)
-		
-	case "hash":
-		// All instances use the same key for consistent hashing
-		return baseKey
-		
-	case "active":
-		// Each instance gets its own key to maintain separate singletons
-		return fmt.Sprintf("%s:node:%s:slot:%s", baseKey, w.swarmInfo.NodeID, w.swarmInfo.TaskSlot)
-		
-	default:
-		return baseKey
-	}
-}
-
-// detectSwarmEnvironment checks if running in Docker Swarm and populates swarm info
-func (w *OTLPWriter) detectSwarmEnvironment() {
-	// Check for Docker Swarm environment variables
-	nodeID := os.Getenv("DOCKER_NODE_ID")
-	serviceName := os.Getenv("DOCKER_SERVICE_NAME")
-	taskSlot := os.Getenv("DOCKER_TASK_SLOT")
-	taskID := os.Getenv("DOCKER_TASK_ID")
-	
-	// Only consider it swarm mode if we have the essential variables
-	if nodeID != "" && serviceName != "" {
-		w.swarmInfo = &swarmEnvironment{
-			NodeID:      nodeID,
-			ServiceName: serviceName,
-			TaskSlot:    taskSlot,
-			TaskID:      taskID,
-			IsSwarmMode: true,
-		}
-		
-		// Always log swarm detection as it affects behavior
-		fmt.Fprintf(os.Stderr, "[INFO OTLP] Detected Docker Swarm environment: node=%s, service=%s, slot=%s, mode=%s\n",
-			nodeID, serviceName, taskSlot, w.SwarmMode)
-	}
-}
-
-// String returns a string representation of the writer.
-func (w *OTLPWriter) String() string {
-	return fmt.Sprintf("otlp writer to %s via %s", w.Endpoint, w.Protocol)
-}
-
-// otlpWriteCloser implements io.WriteCloser for the OTLP writer
-type otlpWriteCloser struct {
-	actualWriter *actualOTLPWriter
-	key          string
-}
-
-// Write implements io.Writer
-func (owc *otlpWriteCloser) Write(p []byte) (int, error) {
-	ctx := context.Background()
-	ctx, span := owc.actualWriter.tracer.Start(ctx, "otlp.Write",
-		trace.WithAttributes(
-			attribute.Int("log.size", len(p)),
-		),
-	)
-	defer span.End()
-
-	// Parse the log entry
-	var entry map[string]interface{}
-	if err := json.Unmarshal(p, &entry); err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "failed to parse log entry")
-		owc.actualWriter.warnf("failed to parse log entry: %v", err)
-		return len(p), nil // Don't fail, just skip
+// OpenWriter creates a new writer instance
+func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
+	ow := &otlpWriter{
+		config:  *w,
+		walPath: w.WALPath,
+		batchCh: make(chan struct{}, 1),
+		stopCh:  make(chan struct{}),
 	}
 
-	// Convert to OTLP log record
-	record := &logspb.LogRecord{
-		TimeUnixNano: uint64(time.Now().UnixNano()),
-		Body:         toAnyValue(entry),
+	// Initialize WAL
+	if err := ow.initWAL(); err != nil {
+		return nil, fmt.Errorf("failed to initialize WAL: %w", err)
 	}
-
-	// Extract known fields
-	if level, ok := entry["level"].(string); ok {
-		record.SeverityNumber = toSeverityNumber(level)
-		record.SeverityText = level
-		span.SetAttributes(attribute.String("log.level", level))
-	}
-	if ts, ok := entry["ts"].(float64); ok {
-		record.TimeUnixNano = uint64(ts * 1e9)
-	}
-	if msg, ok := entry["msg"].(string); ok {
-		record.Body = toAnyValue(msg)
-		// Store full entry as attributes
-		record.Attributes = toAttributes(entry)
-	}
-	
-	// Extract trace context if present
-	// Check both snake_case (trace_id) and camelCase (traceID) as Caddy uses camelCase
-	var hasTraceContext bool
-	var traceIDStr string
-	if traceID, ok := entry["trace_id"].(string); ok {
-		traceIDStr = traceID
-	} else if traceID, ok := entry["traceID"].(string); ok {
-		traceIDStr = traceID
-	}
-	
-	if traceIDStr != "" {
-		if tid := parseTraceID(traceIDStr); tid != nil {
-			record.TraceId = tid
-			hasTraceContext = true
-			span.SetAttributes(attribute.String("log.trace_id", traceIDStr))
-		}
-	}
-	
-	var spanIDStr string
-	if spanID, ok := entry["span_id"].(string); ok {
-		spanIDStr = spanID
-	} else if spanID, ok := entry["spanID"].(string); ok {
-		spanIDStr = spanID
-	}
-	
-	if spanIDStr != "" {
-		if sid := parseSpanID(spanIDStr); sid != nil {
-			record.SpanId = sid
-			hasTraceContext = true
-			span.SetAttributes(attribute.String("log.span_id", spanIDStr))
-		}
-	}
-	span.SetAttributes(attribute.Bool("log.has_trace_context", hasTraceContext))
-
-	owc.actualWriter.addLog(record)
-	span.SetStatus(codes.Ok, "log added to batch")
-	return len(p), nil
-}
-
-// Close implements io.Closer
-func (owc *otlpWriteCloser) Close() error {
-	globalWritersMu.Lock()
-	defer globalWritersMu.Unlock()
-
-	gw, exists := globalWriters[owc.key]
-	if !exists {
-		return nil // Already cleaned up
-	}
-
-	gw.refCount--
-	// Log reference counting at info level for visibility
-	gw.infof("closing OTLP writer reference: endpoint=%s, refcount=%d", gw.config.Endpoint, gw.refCount)
-
-	if gw.refCount <= 0 {
-		// Last reference, clean up
-		delete(globalWriters, owc.key)
-		return gw.close()
-	}
-
-	return nil
-}
-
-// init initializes the actual OTLP writer
-func (w *actualOTLPWriter) init() error {
-	w.logger = zap.NewNop() // Use a no-op logger for now
 
 	// Initialize telemetry
-	w.tracer = otel.Tracer("caddy-otlp-logs", trace.WithInstrumentationVersion("1.0.0"))
-	w.meter = otel.Meter("caddy-otlp-logs", metric.WithInstrumentationVersion("1.0.0"))
-	
-	// Initialize metrics
-	var err error
-	w.logsExported, err = w.meter.Int64Counter(
-		"otlp_logs_exported_total",
-		metric.WithDescription("Total number of logs successfully exported"),
-		metric.WithUnit("1"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create logs_exported metric: %w", err)
-	}
-	
-	w.exportFailures, err = w.meter.Int64Counter(
-		"otlp_export_failures_total",
-		metric.WithDescription("Total number of failed export attempts"),
-		metric.WithUnit("1"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create export_failures metric: %w", err)
-	}
-	
-	w.exportDuration, err = w.meter.Float64Histogram(
-		"otlp_export_duration_seconds",
-		metric.WithDescription("Duration of export operations in seconds"),
-		metric.WithUnit("s"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create export_duration metric: %w", err)
-	}
-	
-	w.batchSize, err = w.meter.Float64Histogram(
-		"otlp_batch_size",
-		metric.WithDescription("Size of log batches sent"),
-		metric.WithUnit("1"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create batch_size metric: %w", err)
-	}
-	
-	w.droppedLogs, err = w.meter.Int64Counter(
-		"otlp_logs_dropped_total",
-		metric.WithDescription("Total number of logs dropped due to full channel"),
-		metric.WithUnit("1"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create dropped_logs metric: %w", err)
-	}
-	
-	w.retryAttempts, err = w.meter.Int64Counter(
-		"otlp_retry_attempts_total",
-		metric.WithDescription("Total number of retry attempts"),
-		metric.WithUnit("1"),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create retry_attempts metric: %w", err)
+	ow.initTelemetry()
+
+	// Initialize resource
+	if err := ow.initResource(); err != nil {
+		ow.closeWAL()
+		return nil, fmt.Errorf("failed to initialize resource: %w", err)
 	}
 
-	// Create resource
-	attrs := []attribute.KeyValue{
-		attribute.String("service.name", w.config.ServiceName),
-	}
-	for k, v := range w.config.ResourceAttributes {
-		attrs = append(attrs, attribute.String(k, v))
-	}
-	res, err := resource.New(context.Background(),
-		resource.WithAttributes(attrs...),
-		resource.WithHost(),
-		resource.WithProcess(),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create resource: %w", err)
+	// Initialize gRPC client
+	if err := ow.initGRPC(); err != nil {
+		ow.closeWAL()
+		return nil, fmt.Errorf("failed to initialize gRPC: %w", err)
 	}
 
-	// Convert to protobuf resource
-	w.resource = &resourcepb.Resource{
-		Attributes: make([]*commonpb.KeyValue, 0, len(res.Attributes())),
-	}
-	for _, attr := range res.Attributes() {
-		w.resource.Attributes = append(w.resource.Attributes, toKeyValue(attr))
-	}
+	// Start batch processor
+	ow.wg.Add(1)
+	go ow.processBatches()
 
-	// Initialize channels
-	w.sendCh = make(chan []*logspb.LogRecord, 100)
-	w.stopCh = make(chan struct{})
-	w.workerDone = make(chan struct{})
+	// Replay WAL on startup
+	go ow.replayWAL()
 
-	// Initialize client based on protocol
-	switch strings.ToLower(w.config.Protocol) {
-	case "grpc":
-		if err := w.initGRPCClient(); err != nil {
-			return fmt.Errorf("failed to initialize gRPC client: %w", err)
-		}
-	case "http/protobuf", "http":
-		if err := w.initHTTPClient(); err != nil {
-			return fmt.Errorf("failed to initialize HTTP client: %w", err)
-		}
-	default:
-		return fmt.Errorf("unsupported protocol: %s (supported: grpc, http/protobuf)", w.config.Protocol)
-	}
-
-	// Start worker
-	go w.worker()
-
-	// Log configuration at info level
-	w.infof("OTLP log writer initialized: endpoint=%s, protocol=%s, service=%s, batch_size=%d, batch_timeout=%s",
-		w.config.Endpoint, w.config.Protocol, w.config.ServiceName, w.config.BatchSize, w.config.BatchTimeout)
-
-	return nil
-}
-
-// close shuts down the actual OTLP writer
-func (w *actualOTLPWriter) close() error {
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return nil
-	}
-	w.closed = true
-	w.mu.Unlock()
-
-	// Signal worker to stop
-	if w.stopCh != nil {
-		close(w.stopCh)
-	}
-	
-	// Wait for worker with timeout
-	if w.workerDone != nil {
-		select {
-		case <-w.workerDone:
-		case <-time.After(10 * time.Second):
-			w.warnf("worker did not finish in time")
-		}
-	}
-
-	// Close gRPC connection
-	if w.grpcConn != nil {
-		if err := w.grpcConn.Close(); err != nil {
-			w.warnf("failed to close gRPC connection: %v", err)
-		}
-	}
-
-	w.infof("OTLP writer closed: sent_batches=%d, failed_batches=%d", 
-		atomic.LoadInt64(&w.sentBatches), atomic.LoadInt64(&w.failedBatches))
-
-	return nil
-}
-
-// worker processes batches in a single goroutine
-func (w *actualOTLPWriter) worker() {
-	ticker := time.NewTicker(time.Duration(w.config.BatchTimeout))
-	defer ticker.Stop()
-	defer close(w.workerDone)
-
-	// Status reporting ticker - report every 5 minutes
-	statusTicker := time.NewTicker(5 * time.Minute)
-	defer statusTicker.Stop()
-
-	w.infof("batch processor worker started: batch_size=%d, batch_timeout=%s", w.config.BatchSize, w.config.BatchTimeout)
-
-	for {
-		select {
-		case batch := <-w.sendCh:
-			w.sendBatchWithRetry(batch)
-			
-		case <-ticker.C:
-			w.mu.Lock()
-			if len(w.logsBatch) > 0 {
-				batch := w.logsBatch
-				w.logsBatch = nil
-				w.mu.Unlock()
-				
-				select {
-				case w.sendCh <- batch:
-				default:
-					if w.droppedLogs != nil {
-						ctx := context.Background()
-						w.droppedLogs.Add(ctx, int64(len(batch)),
-							metric.WithAttributes(
-								attribute.String("reason", "channel_full"),
-							),
-						)
-					}
-					w.warnf("send channel full, dropping batch of %d logs", len(batch))
-				}
-			} else {
-				w.mu.Unlock()
-			}
-			
-		case <-statusTicker.C:
-			// Report periodic status
-			sent := atomic.LoadInt64(&w.sentBatches)
-			failed := atomic.LoadInt64(&w.failedBatches)
-			w.infof("OTLP writer status: sent_batches=%d, failed_batches=%d, endpoint=%s", 
-				sent, failed, w.config.Endpoint)
-			
-		case <-w.stopCh:
-			w.infof("worker received stop signal, performing final flush")
-			// Final flush
-			w.mu.Lock()
-			if len(w.logsBatch) > 0 {
-				batch := w.logsBatch
-				w.logsBatch = nil
-				w.mu.Unlock()
-				w.sendBatchWithRetry(batch)
-			} else {
-				w.mu.Unlock()
-			}
-			return
-		}
-	}
-}
-
-// addLog adds a log record to the batch
-func (w *actualOTLPWriter) addLog(record *logspb.LogRecord) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	
-	if w.closed {
-		return
-	}
-	
-	w.logsBatch = append(w.logsBatch, record)
-	
-	if w.config.Debug {
-		w.debugf("added log to batch: current_batch_size=%d, max_batch_size=%d", 
-			len(w.logsBatch), w.config.BatchSize)
-	}
-	
-	if len(w.logsBatch) >= w.config.BatchSize {
-		batch := w.logsBatch
-		w.logsBatch = nil
-		
-		select {
-		case w.sendCh <- batch:
-			if w.config.Debug {
-				w.debugf("batch size threshold reached, queued for sending: batch_size=%d", len(batch))
-			}
-		default:
-			w.warnf("send channel full, dropping batch of %d logs", len(batch))
-		}
-	}
-}
-
-// sendBatchWithRetry sends a batch with retry logic
-func (w *actualOTLPWriter) sendBatchWithRetry(logs []*logspb.LogRecord) {
-	ctx := context.Background()
-	ctx, span := w.tracer.Start(ctx, "otlp.sendBatchWithRetry",
-		trace.WithAttributes(
-			attribute.Int("batch.size", len(logs)),
-			attribute.Int("max_retries", w.config.MaxRetries),
-		),
-	)
-	defer span.End()
-
-	var lastErr error
-	
-	for attempt := 0; attempt <= w.config.MaxRetries; attempt++ {
-		if attempt > 0 {
-			// Record retry attempt metric
-			if w.retryAttempts != nil {
-				w.retryAttempts.Add(ctx, 1,
-					metric.WithAttributes(
-						attribute.Int("attempt", attempt),
-					),
-				)
-			}
-
-			delay := time.Duration(w.config.RetryDelay) * time.Duration(attempt)
-			if w.config.Debug {
-				w.debugf("retrying batch send after %v (attempt %d/%d)", delay, attempt, w.config.MaxRetries)
-			}
-			span.AddEvent("retry_delay", trace.WithAttributes(
-				attribute.Int("attempt", attempt),
-				attribute.String("delay", delay.String()),
-			))
-			time.Sleep(delay)
-		}
-		
-		ctxTimeout, cancel := context.WithTimeout(ctx, time.Duration(w.config.Timeout))
-		err := w.sendBatch(ctxTimeout, logs)
-		cancel()
-		
-		if err == nil {
-			atomic.AddInt64(&w.sentBatches, 1)
-			if w.config.Debug {
-				w.debugf("successfully sent batch of %d logs", len(logs))
-			}
-			span.SetStatus(codes.Ok, "batch sent successfully")
-			span.SetAttributes(attribute.Int("attempts", attempt+1))
-			return
-		}
-		
-		lastErr = err
-		span.RecordError(err, trace.WithAttributes(
-			attribute.Int("attempt", attempt+1),
-		))
-		w.warnf("failed to send batch (attempt %d/%d): %v", attempt+1, w.config.MaxRetries, err)
-	}
-	
-	// All retries failed
-	atomic.AddInt64(&w.failedBatches, 1)
-	
-	// Record export failure metric
-	if w.exportFailures != nil {
-		w.exportFailures.Add(ctx, 1,
-			metric.WithAttributes(
-				attribute.String("reason", "max_retries_exceeded"),
-			),
-		)
-	}
-	
-	span.SetStatus(codes.Error, "max retries exceeded")
-	span.SetAttributes(attribute.Int("attempts", w.config.MaxRetries+1))
-	w.errorf("failed to send batch after %d attempts: %v", w.config.MaxRetries+1, lastErr)
-}
-
-// sendBatch sends a batch of logs
-func (w *actualOTLPWriter) sendBatch(ctx context.Context, logs []*logspb.LogRecord) error {
-	ctx, span := w.tracer.Start(ctx, "otlp.sendBatch",
-		trace.WithAttributes(
-			attribute.Int("batch.size", len(logs)),
-			attribute.String("protocol", w.config.Protocol),
-			attribute.String("endpoint", w.config.Endpoint),
-		),
-	)
-	defer span.End()
-
-	// Record batch size metric
-	if w.batchSize != nil {
-		w.batchSize.Record(ctx, float64(len(logs)))
-	}
-
-	// Extract trace context from the first log that has it
-	var traceID trace.TraceID
-	var spanID trace.SpanID
-	var hasTraceContext bool
-	for _, log := range logs {
-		if len(log.TraceId) == 16 && len(log.SpanId) == 8 {
-			copy(traceID[:], log.TraceId)
-			copy(spanID[:], log.SpanId)
-			hasTraceContext = true
-			break
-		}
-	}
-	
-	// If we found trace context, create a span context and propagate it
-	if hasTraceContext {
-		// Create a span context from the trace and span IDs
-		spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID: traceID,
-			SpanID:  spanID,
-			Remote:  true,
-		})
-		
-		// Inject the span context into the outgoing context
-		ctx = trace.ContextWithSpanContext(ctx, spanCtx)
-		span.SetAttributes(attribute.Bool("propagated_context", true))
-	}
-	
-	req := &collectorlogspb.ExportLogsServiceRequest{
-		ResourceLogs: []*logspb.ResourceLogs{
-			{
-				Resource: w.resource,
-				ScopeLogs: []*logspb.ScopeLogs{
-					{
-						Scope: &commonpb.InstrumentationScope{
-							Name:    "caddy",
-							Version: "2.0.0",
-						},
-						LogRecords: logs,
-					},
-				},
-			},
-		},
-	}
-
-	// Record start time for duration metric
-	startTime := time.Now()
-	
-	var err error
-	switch strings.ToLower(w.config.Protocol) {
-	case "grpc":
-		_, err = w.grpcClient.Export(ctx, req)
-	case "http/protobuf", "http":
-		err = w.sendHTTPRequest(ctx, req)
-	default:
-		err = fmt.Errorf("unsupported protocol: %s", w.config.Protocol)
-	}
-
-	// Record export duration
-	duration := time.Since(startTime).Seconds()
-	if w.exportDuration != nil {
-		w.exportDuration.Record(ctx, duration,
-			metric.WithAttributes(
-				attribute.String("protocol", w.config.Protocol),
-				attribute.Bool("success", err == nil),
-			),
-		)
-	}
-
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "export failed")
-		return err
-	}
-
-	// Record successful export
-	if w.logsExported != nil {
-		w.logsExported.Add(ctx, int64(len(logs)),
-			metric.WithAttributes(
-				attribute.String("protocol", w.config.Protocol),
-			),
-		)
-	}
-
-	span.SetStatus(codes.Ok, "export successful")
-	return nil
-}
-
-// Helper methods for logging to stderr
-func (w *actualOTLPWriter) debugf(format string, args ...interface{}) {
-	if w.config.Debug {
-		fmt.Fprintf(os.Stderr, "[DEBUG OTLP] "+format+"\n", args...)
-	}
-}
-
-func (w *actualOTLPWriter) infof(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "[INFO OTLP] "+format+"\n", args...)
-}
-
-func (w *actualOTLPWriter) warnf(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "[WARN OTLP] "+format+"\n", args...)
-}
-
-func (w *actualOTLPWriter) errorf(format string, args ...interface{}) {
-	fmt.Fprintf(os.Stderr, "[ERROR OTLP] "+format+"\n", args...)
-}
-
-// initGRPCClient initializes the gRPC client
-func (w *actualOTLPWriter) initGRPCClient() error {
-	opts := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(10 * 1024 * 1024)), // 10MB
-	}
-
-	if w.config.Insecure {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	} else {
-		// Set up TLS configuration
-		tlsConfig := &tls.Config{}
-		
-		// Load CA certificate if specified
-		if w.config.CACert != "" {
-			caCert, err := os.ReadFile(w.config.CACert)
-			if err != nil {
-				return fmt.Errorf("failed to read CA certificate: %w", err)
-			}
-			caCertPool := x509.NewCertPool()
-			if !caCertPool.AppendCertsFromPEM(caCert) {
-				return fmt.Errorf("failed to parse CA certificate")
-			}
-			tlsConfig.RootCAs = caCertPool
-		}
-		
-		// Load client certificate and key for mTLS if specified
-		if w.config.ClientCert != "" && w.config.ClientKey != "" {
-			clientCert, err := tls.LoadX509KeyPair(w.config.ClientCert, w.config.ClientKey)
-			if err != nil {
-				return fmt.Errorf("failed to load client certificate: %w", err)
-			}
-			tlsConfig.Certificates = []tls.Certificate{clientCert}
-		}
-		
-		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
-	}
-
-	// Add compression if specified
-	if w.config.Compression == "gzip" {
-		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor("gzip")))
-	}
-
-	// Add OpenTelemetry instrumentation for trace propagation
-	opts = append(opts, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
-	
-	// Add headers via interceptor if specified
-	if len(w.config.Headers) > 0 {
-		opts = append(opts, grpc.WithUnaryInterceptor(w.grpcHeaderInterceptor()))
-	}
-
-	// Strip scheme from endpoint if present
-	endpoint := w.config.Endpoint
-	if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" {
-		endpoint = u.Host
-		if endpoint == "" {
-			// Fallback to original endpoint if Host is empty (e.g., for "localhost:4317")
-			endpoint = w.config.Endpoint
-		}
-	}
-
-	conn, err := grpc.Dial(endpoint, opts...)
-	if err != nil {
-		return fmt.Errorf("failed to dial gRPC endpoint: %w", err)
-	}
-
-	w.grpcConn = conn
-	w.grpcClient = collectorlogspb.NewLogsServiceClient(conn)
-	return nil
-}
-
-// initHTTPClient initializes the HTTP client
-func (w *actualOTLPWriter) initHTTPClient() error {
-	w.httpClient = &http.Client{
-		Timeout: time.Duration(w.config.Timeout),
-	}
-
-	// Parse endpoint
-	u, err := url.Parse(w.config.Endpoint)
-	if err != nil {
-		return fmt.Errorf("failed to parse endpoint URL: %w", err)
-	}
-
-	// Ensure path ends with /v1/logs
-	if !strings.HasSuffix(u.Path, "/v1/logs") {
-		u.Path = strings.TrimSuffix(u.Path, "/") + "/v1/logs"
-	}
-
-	w.httpEndpoint = u.String()
-	return nil
-}
-
-// grpcHeaderInterceptor creates a gRPC interceptor for headers
-func (w *actualOTLPWriter) grpcHeaderInterceptor() grpc.UnaryClientInterceptor {
-	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-		// Add headers to context metadata
-		md := metadata.New(w.config.Headers)
-		ctx = metadata.NewOutgoingContext(ctx, md)
-		return invoker(ctx, method, req, reply, cc, opts...)
-	}
-}
-
-// sendHTTPRequest sends logs via HTTP/protobuf
-func (w *actualOTLPWriter) sendHTTPRequest(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) error {
-	// Implementation would marshal to protobuf and send via HTTP
-	return fmt.Errorf("HTTP/protobuf protocol not yet implemented")
+	return ow, nil
 }
 
 // parseHeadersFromEnv parses headers from environment variable
@@ -1128,10 +337,647 @@ func (w *OTLPWriter) parseHeadersFromEnv(envVar string) {
 	}
 }
 
-// UnmarshalCaddyfile sets up the OTLP writer from Caddyfile tokens.
+// initTelemetry initializes OpenTelemetry tracing and metrics
+func (ow *otlpWriter) initTelemetry() {
+	ow.tracer = otel.Tracer("caddy-otlp-logs", trace.WithInstrumentationVersion("1.0.0"))
+	ow.meter = otel.Meter("caddy-otlp-logs", metric.WithInstrumentationVersion("1.0.0"))
+
+	// Initialize metrics
+	var err error
+	ow.logsExported, err = ow.meter.Int64Counter(
+		"otlp_logs_exported_total",
+		metric.WithDescription("Total number of logs successfully exported"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create logs_exported metric: %v", err)
+	}
+
+	ow.exportFailures, err = ow.meter.Int64Counter(
+		"otlp_export_failures_total",
+		metric.WithDescription("Total number of failed export attempts"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create export_failures metric: %v", err)
+	}
+
+	ow.exportDuration, err = ow.meter.Float64Histogram(
+		"otlp_export_duration_seconds",
+		metric.WithDescription("Duration of export operations in seconds"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		ow.debugf("failed to create export_duration metric: %v", err)
+	}
+
+	ow.batchSize, err = ow.meter.Float64Histogram(
+		"otlp_batch_size",
+		metric.WithDescription("Size of log batches sent"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create batch_size metric: %v", err)
+	}
+
+	ow.droppedLogs, err = ow.meter.Int64Counter(
+		"otlp_logs_dropped_total",
+		metric.WithDescription("Total number of logs dropped due to full channel"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create dropped_logs metric: %v", err)
+	}
+
+	ow.retryAttempts, err = ow.meter.Int64Counter(
+		"otlp_retry_attempts_total",
+		metric.WithDescription("Total number of retry attempts"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create retry_attempts metric: %v", err)
+	}
+}
+
+// initWAL initializes the Write-Ahead Log
+func (ow *otlpWriter) initWAL() error {
+	// Create WAL directory if it doesn't exist
+	walDir := filepath.Dir(ow.walPath)
+	if err := os.MkdirAll(walDir, 0755); err != nil {
+		return fmt.Errorf("failed to create WAL directory: %w", err)
+	}
+
+	// Open WAL file in append mode
+	f, err := os.OpenFile(ow.walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open WAL file: %w", err)
+	}
+
+	ow.walFile = f
+	ow.infof("WAL initialized: %s", ow.walPath)
+	return nil
+}
+
+// closeWAL closes the WAL file
+func (ow *otlpWriter) closeWAL() {
+	ow.walMu.Lock()
+	defer ow.walMu.Unlock()
+
+	if ow.walFile != nil {
+		ow.walFile.Close()
+		ow.walFile = nil
+	}
+}
+
+// initResource creates the OTLP resource
+func (ow *otlpWriter) initResource() error {
+	attrs := []attribute.KeyValue{
+		attribute.String("service.name", ow.config.ServiceName),
+	}
+
+	// Add resource attributes from config
+	for k, v := range ow.config.ResourceAttributes {
+		attrs = append(attrs, attribute.String(k, v))
+	}
+
+	res, err := resource.New(context.Background(),
+		resource.WithAttributes(attrs...),
+		resource.WithHost(),
+		resource.WithProcess(),
+	)
+	if err != nil {
+		return err
+	}
+
+	// Convert to protobuf
+	ow.resource = &resourcepb.Resource{
+		Attributes: make([]*commonpb.KeyValue, 0, len(res.Attributes())),
+	}
+	for _, attr := range res.Attributes() {
+		ow.resource.Attributes = append(ow.resource.Attributes, toKeyValue(attr))
+	}
+
+	return nil
+}
+
+// initGRPC initializes the gRPC client
+func (ow *otlpWriter) initGRPC() error {
+	opts := []grpc.DialOption{}
+
+	if ow.config.Insecure {
+		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	} else {
+		tlsConfig := &tls.Config{}
+
+		// Load CA cert if specified
+		if ow.config.CACert != "" {
+			caCert, err := os.ReadFile(ow.config.CACert)
+			if err != nil {
+				return fmt.Errorf("failed to read CA cert: %w", err)
+			}
+			caCertPool := x509.NewCertPool()
+			if !caCertPool.AppendCertsFromPEM(caCert) {
+				return fmt.Errorf("failed to parse CA cert")
+			}
+			tlsConfig.RootCAs = caCertPool
+		}
+
+		// Load client cert if specified
+		if ow.config.ClientCert != "" && ow.config.ClientKey != "" {
+			clientCert, err := tls.LoadX509KeyPair(ow.config.ClientCert, ow.config.ClientKey)
+			if err != nil {
+				return fmt.Errorf("failed to load client cert: %w", err)
+			}
+			tlsConfig.Certificates = []tls.Certificate{clientCert}
+		}
+
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
+	}
+
+	// Add compression if specified
+	if ow.config.Compression == "gzip" {
+		opts = append(opts, grpc.WithDefaultCallOptions(grpc.UseCompressor("gzip")))
+	}
+
+	// Add headers if specified
+	if len(ow.config.Headers) > 0 {
+		opts = append(opts, grpc.WithUnaryInterceptor(ow.headerInterceptor()))
+	}
+
+	// Parse endpoint
+	endpoint := ow.config.Endpoint
+	if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" {
+		endpoint = u.Host
+		if endpoint == "" {
+			endpoint = ow.config.Endpoint
+		}
+	}
+
+	conn, err := grpc.Dial(endpoint, opts...)
+	if err != nil {
+		return fmt.Errorf("failed to dial gRPC: %w", err)
+	}
+
+	ow.grpcConn = conn
+	ow.grpcClient = collectorlogspb.NewLogsServiceClient(conn)
+
+	ow.infof("gRPC client initialized: %s", ow.config.Endpoint)
+	return nil
+}
+
+// headerInterceptor adds headers to gRPC requests
+func (ow *otlpWriter) headerInterceptor() grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		md := metadata.New(ow.config.Headers)
+		ctx = metadata.NewOutgoingContext(ctx, md)
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+}
+
+// Write implements io.Writer
+func (ow *otlpWriter) Write(p []byte) (int, error) {
+	ctx := context.Background()
+	ctx, span := ow.tracer.Start(ctx, "otlp.Write",
+		trace.WithAttributes(
+			attribute.Int("log.size", len(p)),
+		),
+	)
+	defer span.End()
+
+	// Parse log entry
+	var entry map[string]interface{}
+	if err := json.Unmarshal(p, &entry); err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "failed to parse log entry")
+		ow.debugf("failed to parse log entry: %v", err)
+		return len(p), nil // Skip invalid entries
+	}
+
+	// Convert to OTLP log record
+	record := &logspb.LogRecord{
+		TimeUnixNano: uint64(time.Now().UnixNano()),
+		Body:         toAnyValue(entry),
+	}
+
+	// Extract fields
+	if level, ok := entry["level"].(string); ok {
+		record.SeverityNumber = toSeverityNumber(level)
+		record.SeverityText = level
+		span.SetAttributes(attribute.String("log.level", level))
+	}
+	if ts, ok := entry["ts"].(float64); ok {
+		record.TimeUnixNano = uint64(ts * 1e9)
+	}
+	if msg, ok := entry["msg"].(string); ok {
+		record.Body = toAnyValue(msg)
+		record.Attributes = toAttributes(entry)
+	}
+
+	// Extract trace context - check both snake_case and camelCase
+	var hasTraceContext bool
+	var traceIDStr string
+	if traceID, ok := entry["trace_id"].(string); ok {
+		traceIDStr = traceID
+	} else if traceID, ok := entry["traceID"].(string); ok {
+		traceIDStr = traceID
+	}
+
+	if traceIDStr != "" {
+		if tid := parseTraceID(traceIDStr); tid != nil {
+			record.TraceId = tid
+			hasTraceContext = true
+			span.SetAttributes(attribute.String("log.trace_id", traceIDStr))
+		}
+	}
+
+	var spanIDStr string
+	if spanID, ok := entry["span_id"].(string); ok {
+		spanIDStr = spanID
+	} else if spanID, ok := entry["spanID"].(string); ok {
+		spanIDStr = spanID
+	}
+
+	if spanIDStr != "" {
+		if sid := parseSpanID(spanIDStr); sid != nil {
+			record.SpanId = sid
+			hasTraceContext = true
+			span.SetAttributes(attribute.String("log.span_id", spanIDStr))
+		}
+	}
+	span.SetAttributes(attribute.Bool("log.has_trace_context", hasTraceContext))
+
+	// Write to WAL first
+	if err := ow.writeToWAL(record); err != nil {
+		span.RecordError(err)
+		ow.warnf("Failed to write to WAL: %v", err)
+	}
+
+	// Add to batch
+	ow.addToBatch(record)
+
+	span.SetStatus(codes.Ok, "log added to batch")
+	return len(p), nil
+}
+
+// writeToWAL writes a log record to the WAL
+func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
+	ow.walMu.Lock()
+	defer ow.walMu.Unlock()
+
+	if ow.walFile == nil {
+		return fmt.Errorf("WAL not initialized")
+	}
+
+	// Marshal record to JSON (simple format)
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+
+	// Write to WAL with newline delimiter
+	if _, err := ow.walFile.Write(append(data, '\n')); err != nil {
+		return err
+	}
+
+	// Sync to disk
+	return ow.walFile.Sync()
+}
+
+// addToBatch adds a record to the current batch
+func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
+	ow.mu.Lock()
+	defer ow.mu.Unlock()
+
+	if ow.closed {
+		return
+	}
+
+	ow.batch = append(ow.batch, record)
+
+	// Trigger batch send if size threshold reached
+	if len(ow.batch) >= ow.config.BatchSize {
+		select {
+		case ow.batchCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// processBatches processes batches periodically or when threshold reached
+func (ow *otlpWriter) processBatches() {
+	defer ow.wg.Done()
+
+	ticker := time.NewTicker(time.Duration(ow.config.BatchTimeout))
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ow.batchCh:
+			ow.sendBatchWithRetry()
+		case <-ticker.C:
+			ow.sendBatchWithRetry()
+		case <-ow.stopCh:
+			ow.sendBatchWithRetry() // Final flush
+			return
+		}
+	}
+}
+
+// sendBatchWithRetry sends a batch with retry logic
+func (ow *otlpWriter) sendBatchWithRetry() {
+	ow.mu.Lock()
+	if len(ow.batch) == 0 {
+		ow.mu.Unlock()
+		return
+	}
+
+	batch := ow.batch
+	ow.batch = nil
+	ow.mu.Unlock()
+
+	ctx := context.Background()
+	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatchWithRetry",
+		trace.WithAttributes(
+			attribute.Int("batch.size", len(batch)),
+			attribute.Int("max_retries", ow.config.MaxRetries),
+		),
+	)
+	defer span.End()
+
+	var lastErr error
+
+	for attempt := 0; attempt <= ow.config.MaxRetries; attempt++ {
+		if attempt > 0 {
+			// Record retry attempt metric
+			if ow.retryAttempts != nil {
+				ow.retryAttempts.Add(ctx, 1,
+					metric.WithAttributes(
+						attribute.Int("attempt", attempt),
+					),
+				)
+			}
+
+			delay := time.Duration(ow.config.RetryDelay) * time.Duration(attempt)
+			ow.debugf("retrying batch send after %v (attempt %d/%d)", delay, attempt, ow.config.MaxRetries)
+			span.AddEvent("retry_delay", trace.WithAttributes(
+				attribute.Int("attempt", attempt),
+				attribute.String("delay", delay.String()),
+			))
+			time.Sleep(delay)
+		}
+
+		err := ow.sendBatch(ctx, batch)
+
+		if err == nil {
+			ow.debugf("successfully sent batch of %d logs", len(batch))
+			span.SetStatus(codes.Ok, "batch sent successfully")
+			span.SetAttributes(attribute.Int("attempts", attempt+1))
+			return
+		}
+
+		lastErr = err
+		span.RecordError(err, trace.WithAttributes(
+			attribute.Int("attempt", attempt+1),
+		))
+		ow.warnf("failed to send batch (attempt %d/%d): %v", attempt+1, ow.config.MaxRetries, err)
+	}
+
+	// All retries failed
+	// Record export failure metric
+	if ow.exportFailures != nil {
+		ow.exportFailures.Add(ctx, 1,
+			metric.WithAttributes(
+				attribute.String("reason", "max_retries_exceeded"),
+			),
+		)
+	}
+
+	span.SetStatus(codes.Error, "max retries exceeded")
+	span.SetAttributes(attribute.Int("attempts", ow.config.MaxRetries+1))
+	ow.errorf("failed to send batch after %d attempts: %v", ow.config.MaxRetries+1, lastErr)
+}
+
+// sendBatch sends the current batch over the network
+func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) error {
+	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatch",
+		trace.WithAttributes(
+			attribute.Int("batch.size", len(batch)),
+			attribute.String("protocol", ow.config.Protocol),
+			attribute.String("endpoint", ow.config.Endpoint),
+		),
+	)
+	defer span.End()
+
+	// Record batch size metric
+	if ow.batchSize != nil {
+		ow.batchSize.Record(ctx, float64(len(batch)))
+	}
+
+	// Extract trace context from the first log that has it for propagation
+	var traceID trace.TraceID
+	var spanID trace.SpanID
+	var hasTraceContext bool
+	for _, log := range batch {
+		if len(log.TraceId) == 16 && len(log.SpanId) == 8 {
+			copy(traceID[:], log.TraceId)
+			copy(spanID[:], log.SpanId)
+			hasTraceContext = true
+			break
+		}
+	}
+
+	// If we found trace context, propagate it
+	if hasTraceContext {
+		spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID: traceID,
+			SpanID:  spanID,
+			Remote:  true,
+		})
+		ctx = trace.ContextWithSpanContext(ctx, spanCtx)
+		span.SetAttributes(attribute.Bool("propagated_context", true))
+
+		// Inject trace context as gRPC metadata headers
+		propagator := otel.GetTextMapPropagator()
+		carrier := propagation.MapCarrier{}
+		propagator.Inject(ctx, carrier)
+
+		// Convert to gRPC metadata
+		md, ok := metadata.FromOutgoingContext(ctx)
+		if !ok {
+			md = metadata.New(nil)
+		}
+		for k, v := range carrier {
+			md.Set(k, v)
+		}
+		ctx = metadata.NewOutgoingContext(ctx, md)
+	}
+
+	// Send via gRPC with timeout
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(ow.config.Timeout))
+	defer cancel()
+
+	req := &collectorlogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: ow.resource,
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						Scope: &commonpb.InstrumentationScope{
+							Name:    "caddy",
+							Version: "2.0.0",
+						},
+						LogRecords: batch,
+					},
+				},
+			},
+		},
+	}
+
+	startTime := time.Now()
+	_, err := ow.grpcClient.Export(ctx, req)
+	duration := time.Since(startTime).Seconds()
+
+	// Record export duration
+	if ow.exportDuration != nil {
+		ow.exportDuration.Record(ctx, duration,
+			metric.WithAttributes(
+				attribute.String("protocol", ow.config.Protocol),
+				attribute.Bool("success", err == nil),
+			),
+		)
+	}
+
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+
+	// Record successful export
+	if ow.logsExported != nil {
+		ow.logsExported.Add(ctx, int64(len(batch)),
+			metric.WithAttributes(
+				attribute.String("protocol", ow.config.Protocol),
+			),
+		)
+	}
+
+	span.SetStatus(codes.Ok, "export successful")
+
+	// On success, truncate WAL
+	ow.truncateWAL()
+	return nil
+}
+
+// truncateWAL truncates the WAL after successful send
+func (ow *otlpWriter) truncateWAL() {
+	ow.walMu.Lock()
+	defer ow.walMu.Unlock()
+
+	if ow.walFile == nil {
+		return
+	}
+
+	// Close and reopen to truncate
+	ow.walFile.Close()
+	f, err := os.OpenFile(ow.walPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		ow.warnf("Failed to truncate WAL: %v", err)
+		return
+	}
+	ow.walFile = f
+}
+
+// replayWAL replays unsent logs from the WAL
+func (ow *otlpWriter) replayWAL() {
+	ow.walMu.Lock()
+	walPath := ow.walPath
+	ow.walMu.Unlock()
+
+	// Open WAL for reading
+	f, err := os.Open(walPath)
+	if err != nil {
+		return // No WAL to replay
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	var records []*logspb.LogRecord
+
+	for scanner.Scan() {
+		var record logspb.LogRecord
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			continue // Skip invalid entries
+		}
+		records = append(records, &record)
+	}
+
+	if len(records) == 0 {
+		return
+	}
+
+	ow.infof("Replaying %d logs from WAL", len(records))
+
+	// Add replayed records to batch
+	for _, record := range records {
+		ow.addToBatch(record)
+	}
+
+	// Trigger send
+	select {
+	case ow.batchCh <- struct{}{}:
+	default:
+	}
+}
+
+// Close implements io.Closer
+func (ow *otlpWriter) Close() error {
+	ow.mu.Lock()
+	if ow.closed {
+		ow.mu.Unlock()
+		return nil
+	}
+	ow.closed = true
+	ow.mu.Unlock()
+
+	// Stop batch processor
+	close(ow.stopCh)
+	ow.wg.Wait()
+
+	// Close gRPC
+	if ow.grpcConn != nil {
+		ow.grpcConn.Close()
+	}
+
+	// Close WAL
+	ow.closeWAL()
+
+	ow.infof("Writer closed")
+	return nil
+}
+
+// Helper methods for logging
+func (ow *otlpWriter) debugf(format string, args ...interface{}) {
+	if ow.config.Debug {
+		fmt.Fprintf(os.Stderr, "[DEBUG OTLP] "+format+"\n", args...)
+	}
+}
+
+func (ow *otlpWriter) infof(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[INFO OTLP] "+format+"\n", args...)
+}
+
+func (ow *otlpWriter) warnf(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[WARN OTLP] "+format+"\n", args...)
+}
+
+func (ow *otlpWriter) errorf(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, "[ERROR OTLP] "+format+"\n", args...)
+}
+
+// UnmarshalCaddyfile implements caddyfile.Unmarshaler
 func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
-		// No arguments on the same line  
 		if d.NextArg() {
 			return d.ArgErr()
 		}
@@ -1143,37 +989,81 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.ArgErr()
 				}
 				w.Endpoint = d.Val()
-
 			case "protocol":
 				if !d.NextArg() {
 					return d.ArgErr()
 				}
 				w.Protocol = d.Val()
-
-			case "insecure":
-				if d.NextArg() {
-					val := d.Val()
-					if val == "true" {
-						w.Insecure = true
-					} else if val == "false" {
-						w.Insecure = false
-					} else {
-						return d.Errf("insecure must be 'true' or 'false', got '%s'", val)
-					}
-				} else {
-					w.Insecure = true
+			case "service_name":
+				if !d.NextArg() {
+					return d.ArgErr()
 				}
-
+				w.ServiceName = d.Val()
+			case "wal_path":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				w.WALPath = d.Val()
+			case "batch_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid batch_size: %v", err)
+				}
+				w.BatchSize = size
+			case "batch_timeout":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid batch_timeout duration: %v", err)
+				}
+				w.BatchTimeout = caddy.Duration(dur)
 			case "timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
 				}
-				dur, err := caddy.ParseDuration(d.Val())
+				dur, err := time.ParseDuration(d.Val())
 				if err != nil {
 					return d.Errf("invalid timeout duration: %v", err)
 				}
 				w.Timeout = caddy.Duration(dur)
-
+			case "max_retries":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var retries int
+				_, err := fmt.Sscanf(d.Val(), "%d", &retries)
+				if err != nil {
+					return d.Errf("invalid max_retries: %v", err)
+				}
+				w.MaxRetries = retries
+			case "insecure":
+				w.Insecure = true
+			case "compression":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				w.Compression = d.Val()
+			case "ca_cert":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				w.CACert = d.Val()
+			case "client_cert":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				w.ClientCert = d.Val()
+			case "client_key":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				w.ClientKey = d.Val()
 			case "headers":
 				if w.Headers == nil {
 					w.Headers = make(map[string]string)
@@ -1185,13 +1075,6 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					}
 					w.Headers[name] = d.Val()
 				}
-
-			case "service_name":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.ServiceName = d.Val()
-
 			case "resource_attributes":
 				if w.ResourceAttributes == nil {
 					w.ResourceAttributes = make(map[string]string)
@@ -1203,28 +1086,6 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					}
 					w.ResourceAttributes[name] = d.Val()
 				}
-
-			case "batch_size":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				var size int
-				_, err := fmt.Sscanf(d.Val(), "%d", &size)
-				if err != nil {
-					return d.Errf("invalid batch_size: %v", err)
-				}
-				w.BatchSize = size
-
-			case "batch_timeout":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				dur, err := caddy.ParseDuration(d.Val())
-				if err != nil {
-					return d.Errf("invalid batch_timeout duration: %v", err)
-				}
-				w.BatchTimeout = caddy.Duration(dur)
-
 			case "debug":
 				if d.NextArg() {
 					val := d.Val()
@@ -1238,50 +1099,11 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				} else {
 					w.Debug = true
 				}
-
-			case "compression":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.Compression = d.Val()
-
-			case "ca_cert":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.CACert = d.Val()
-
-			case "client_cert":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.ClientCert = d.Val()
-
-			case "client_key":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.ClientKey = d.Val()
-
-			case "swarm_mode":
-				if !d.NextArg() {
-					return d.ArgErr()
-				}
-				w.SwarmMode = d.Val()
-				// Validate the value
-				switch strings.ToLower(w.SwarmMode) {
-				case "disabled", "replica", "hash", "active":
-					// Valid modes
-				default:
-					return d.Errf("invalid swarm_mode: %s (valid options: disabled, replica, hash, active)", w.SwarmMode)
-				}
-
 			default:
 				return d.Errf("unrecognized subdirective: %s", d.Val())
 			}
 		}
 	}
-
 	return nil
 }
 
@@ -1291,7 +1113,7 @@ func toKeyValue(attr attribute.KeyValue) *commonpb.KeyValue {
 	kv := &commonpb.KeyValue{
 		Key: string(attr.Key),
 	}
-	
+
 	switch attr.Value.Type() {
 	case attribute.STRING:
 		kv.Value = &commonpb.AnyValue{
@@ -1324,7 +1146,7 @@ func toKeyValue(attr attribute.KeyValue) *commonpb.KeyValue {
 			},
 		}
 	}
-	
+
 	return kv
 }
 
@@ -1421,85 +1243,29 @@ func toFloat64(v interface{}) float64 {
 }
 
 // parseTraceID parses a trace ID from string to 16-byte array
-// Supports both 32-character hex string and 16-byte binary formats
 func parseTraceID(traceID string) []byte {
-	// Remove any dashes or spaces
 	traceID = strings.ReplaceAll(traceID, "-", "")
 	traceID = strings.ReplaceAll(traceID, " ", "")
-	
-	// Check if it's a valid 32-character hex string (16 bytes)
+
 	if len(traceID) == 32 {
 		if b, err := hex.DecodeString(traceID); err == nil && len(b) == 16 {
 			return b
 		}
 	}
-	
+
 	return nil
 }
 
 // parseSpanID parses a span ID from string to 8-byte array
-// Supports both 16-character hex string and 8-byte binary formats
 func parseSpanID(spanID string) []byte {
-	// Remove any dashes or spaces
 	spanID = strings.ReplaceAll(spanID, "-", "")
 	spanID = strings.ReplaceAll(spanID, " ", "")
-	
-	// Check if it's a valid 16-character hex string (8 bytes)
+
 	if len(spanID) == 16 {
 		if b, err := hex.DecodeString(spanID); err == nil && len(b) == 8 {
 			return b
 		}
 	}
-	
+
 	return nil
-}
-
-// noOpWriteCloser is a writer that discards all input (used for non-primary replicas)
-type noOpWriteCloser struct{}
-
-func (n *noOpWriteCloser) Write(p []byte) (int, error) {
-	// Discard the data but return success
-	return len(p), nil
-}
-
-func (n *noOpWriteCloser) Close() error {
-	// Nothing to close
-	return nil
-}
-
-// Test helpers - only exposed for testing
-type testHelper interface {
-	setGRPCClient(client collectorlogspb.LogsServiceClient)
-	getActualWriter() *actualOTLPWriter
-}
-
-// testWriteCloser wraps otlpWriteCloser to expose test methods
-type testWriteCloser struct {
-	*otlpWriteCloser
-}
-
-func (twc *testWriteCloser) setGRPCClient(client collectorlogspb.LogsServiceClient) {
-	if twc.otlpWriteCloser != nil && twc.otlpWriteCloser.actualWriter != nil {
-		twc.otlpWriteCloser.actualWriter.grpcClient = client
-	}
-}
-
-func (twc *testWriteCloser) getActualWriter() *actualOTLPWriter {
-	if twc.otlpWriteCloser != nil {
-		return twc.otlpWriteCloser.actualWriter
-	}
-	return nil
-}
-
-// openWriterForTest returns a write closer with test capabilities
-func (w *OTLPWriter) openWriterForTest() (*testWriteCloser, error) {
-	wc, err := w.OpenWriter()
-	if err != nil {
-		return nil, err
-	}
-	owc, ok := wc.(*otlpWriteCloser)
-	if !ok {
-		return nil, fmt.Errorf("unexpected writer type")
-	}
-	return &testWriteCloser{otlpWriteCloser: owc}, nil
 }
