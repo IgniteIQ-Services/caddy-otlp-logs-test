@@ -1,0 +1,44 @@
+{
+	admin :2019
+	debug
+}
+
+:80 {
+	log {
+		format json
+		output otlp {
+			endpoint otlp-server:4317
+			protocol grpc
+			insecure true
+			service_name caddy-test
+			batch_size 50
+			batch_timeout 2s
+			max_batch_size 10000
+			max_wal_size 104857600
+			max_retries 3
+			retry_delay 1s
+			wal_path /tmp/caddy-otlp-wal
+			debug
+		}
+	}
+
+	handle /health {
+		respond "OK" 200
+	}
+
+	handle /metrics {
+		metrics
+	}
+
+	handle /test/* {
+		respond "Request ID: {http.request.uuid}" 200
+	}
+
+	handle /slow {
+		respond "Slow response" 200
+	}
+
+	handle {
+		respond "Backend" 200
+	}
+}

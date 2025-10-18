@@ -63,6 +63,8 @@ type OTLPWriter struct {
 	WALPath      string         `json:"wal_path,omitempty"`
 	BatchSize    int            `json:"batch_size,omitempty"`
 	BatchTimeout caddy.Duration `json:"batch_timeout,omitempty"`
+	MaxBatchSize int            `json:"max_batch_size,omitempty"` // Maximum batch size to prevent unbounded growth
+	MaxWALSize   int64          `json:"max_wal_size,omitempty"`   // Maximum WAL file size in bytes (0 = unlimited)
 
 	// Retry configuration
 	MaxRetries int            `json:"max_retries,omitempty"`
@@ -90,9 +92,10 @@ type otlpWriter struct {
 	grpcClient   collectorlogspb.LogsServiceClient
 
 	// WAL
-	walFile *os.File
-	walMu   sync.Mutex
-	walPath string
+	walFile   *os.File
+	walMu     sync.Mutex
+	walPath   string
+	walBroken bool // Track if WAL is in broken state
 
 	// Batching
 	mu      sync.Mutex
@@ -187,6 +190,12 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 	}
 	if w.BatchTimeout == 0 {
 		w.BatchTimeout = caddy.Duration(5 * time.Second)
+	}
+	if w.MaxBatchSize == 0 {
+		w.MaxBatchSize = 10000 // Default: prevent unbounded growth during outages
+	}
+	if w.MaxWALSize == 0 {
+		w.MaxWALSize = 100 * 1024 * 1024 // Default: 100MB limit to prevent disk exhaustion
 	}
 	if w.MaxRetries == 0 {
 		w.MaxRetries = 3
@@ -313,8 +322,12 @@ func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
 	ow.wg.Add(1)
 	go ow.processBatches()
 
-	// Replay WAL on startup
-	go ow.replayWAL()
+	// Replay WAL on startup - track with WaitGroup
+	ow.wg.Add(1)
+	go func() {
+		defer ow.wg.Done()
+		ow.replayWAL()
+	}()
 
 	return ow, nil
 }
@@ -624,8 +637,29 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 	ow.walMu.Lock()
 	defer ow.walMu.Unlock()
 
+	// Check if WAL is in broken state
+	if ow.walBroken {
+		return fmt.Errorf("WAL is in broken state")
+	}
+
 	if ow.walFile == nil {
 		return fmt.Errorf("WAL not initialized")
+	}
+
+	// Check WAL file size limit
+	if ow.config.MaxWALSize > 0 {
+		if stat, err := ow.walFile.Stat(); err == nil {
+			if stat.Size() >= ow.config.MaxWALSize {
+				ow.warnf("WAL size limit (%d bytes) reached, dropping log", ow.config.MaxWALSize)
+				if ow.droppedLogs != nil {
+					ctx := context.Background()
+					ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
+						attribute.String("reason", "wal_size_limit_exceeded"),
+					))
+				}
+				return fmt.Errorf("WAL size limit exceeded")
+			}
+		}
 	}
 
 	// Marshal record to JSON (simple format)
@@ -636,11 +670,21 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 
 	// Write to WAL with newline delimiter
 	if _, err := ow.walFile.Write(append(data, '\n')); err != nil {
+		// Mark WAL as broken on write errors
+		ow.walBroken = true
+		ow.errorf("WAL write failed, marking as broken: %v", err)
 		return err
 	}
 
 	// Sync to disk
-	return ow.walFile.Sync()
+	if err := ow.walFile.Sync(); err != nil {
+		// Mark WAL as broken on sync errors
+		ow.walBroken = true
+		ow.errorf("WAL sync failed, marking as broken: %v", err)
+		return err
+	}
+
+	return nil
 }
 
 // addToBatch adds a record to the current batch
@@ -649,6 +693,18 @@ func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
 	defer ow.mu.Unlock()
 
 	if ow.closed {
+		return
+	}
+
+	// Prevent unbounded batch growth during network outages
+	if len(ow.batch) >= ow.config.MaxBatchSize {
+		ow.warnf("Batch size limit (%d) reached, dropping log to prevent memory exhaustion", ow.config.MaxBatchSize)
+		if ow.droppedLogs != nil {
+			ctx := context.Background()
+			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("reason", "max_batch_size_exceeded"),
+			))
+		}
 		return
 	}
 
@@ -878,18 +934,44 @@ func (ow *otlpWriter) truncateWAL() {
 		return
 	}
 
-	// Close and reopen to truncate
-	ow.walFile.Close()
+	// Close old file first, checking for errors
+	if err := ow.walFile.Close(); err != nil {
+		ow.warnf("Error closing WAL during truncate: %v", err)
+	}
+	ow.walFile = nil // Set to nil immediately to prevent double-close
+
+	// Attempt to reopen with truncate
 	f, err := os.OpenFile(ow.walPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
 	if err != nil {
-		ow.warnf("Failed to truncate WAL: %v", err)
+		ow.errorf("Failed to truncate WAL: %v", err)
+
+		// Recovery: try to reopen in append mode to continue operations
+		ow.debugf("Attempting WAL recovery by reopening in append mode")
+		if recoverFile, recoverErr := os.OpenFile(ow.walPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); recoverErr == nil {
+			ow.walFile = recoverFile
+			ow.walBroken = false // Clear broken state on successful recovery
+			ow.infof("WAL recovered in append mode")
+		} else {
+			ow.errorf("WAL recovery failed: %v - WAL is now disabled", recoverErr)
+			ow.walBroken = true // Mark as broken
+		}
 		return
 	}
+
 	ow.walFile = f
+	ow.walBroken = false // Clear broken state on successful truncate
+	ow.debugf("WAL truncated successfully")
 }
 
 // replayWAL replays unsent logs from the WAL
 func (ow *otlpWriter) replayWAL() {
+	// Check if we're shutting down
+	select {
+	case <-ow.stopCh:
+		return
+	default:
+	}
+
 	ow.walMu.Lock()
 	walPath := ow.walPath
 	ow.walMu.Unlock()
@@ -905,6 +987,14 @@ func (ow *otlpWriter) replayWAL() {
 	var records []*logspb.LogRecord
 
 	for scanner.Scan() {
+		// Check for shutdown signal periodically
+		select {
+		case <-ow.stopCh:
+			ow.debugf("WAL replay interrupted by shutdown")
+			return
+		default:
+		}
+
 		var record logspb.LogRecord
 		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
 			continue // Skip invalid entries
@@ -920,6 +1010,13 @@ func (ow *otlpWriter) replayWAL() {
 
 	// Add replayed records to batch
 	for _, record := range records {
+		// Check for shutdown before each batch addition
+		select {
+		case <-ow.stopCh:
+			ow.debugf("WAL replay aborted during batch addition")
+			return
+		default:
+		}
 		ow.addToBatch(record)
 	}
 
@@ -944,9 +1041,28 @@ func (ow *otlpWriter) Close() error {
 	close(ow.stopCh)
 	ow.wg.Wait()
 
-	// Close gRPC
+	// Close batchCh to release resources (no more writes will happen after wg.Wait())
+	close(ow.batchCh)
+
+	// Close gRPC with context timeout for graceful shutdown
 	if ow.grpcConn != nil {
-		ow.grpcConn.Close()
+		// Give gRPC connections time to drain
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Wait briefly for in-flight RPCs
+		done := make(chan struct{})
+		go func() {
+			ow.grpcConn.Close()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			ow.debugf("gRPC connection closed gracefully")
+		case <-ctx.Done():
+			ow.warnf("gRPC connection close timed out")
+		}
 	}
 
 	// Close WAL

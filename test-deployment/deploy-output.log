@@ -1,0 +1,105 @@
+========================================
+Caddy OTLP Memory Leak Test - Full Suite
+========================================
+Stack Name: otlp-test
+Test Duration: 120s
+Monitor Interval: 5s
+========================================
+
+[0;34m[INFO][0m Step 1: Checking Docker...
+[0;32m[SUCCESS][0m Docker is running
+[0;34m[INFO][0m Step 2: Checking Docker Swarm...
+[0;32m[SUCCESS][0m Swarm already initialized
+ID                            HOSTNAME      STATUS    AVAILABILITY   MANAGER STATUS   ENGINE VERSION
+7va7134w8q5g4dxjieqacgbjr *   nass-laptop   Ready     Active         Leader           28.4.0
+[0;34m[INFO][0m Step 3: Building Docker images...
+[0;34m[INFO][0m Building mock OTLP server...
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 358B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/golang:1.21-alpine
+#2 ...
+
+#3 [internal] load metadata for docker.io/library/alpine:latest
+#3 DONE 0.5s
+
+#2 [internal] load metadata for docker.io/library/golang:1.21-alpine
+#2 DONE 1.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 2B done
+#4 DONE 0.0s
+
+#5 [stage-1 1/3] FROM docker.io/library/alpine:latest@sha256:4b7ce07002c69e8f3d704a9c5d6fd3053be500b7f1c69fc0d80990c2ad8dd412
+#5 DONE 0.0s
+
+#6 [stage-1 2/3] RUN apk add --no-cache ca-certificates
+#6 CACHED
+
+#7 [internal] load build context
+#7 transferring context: 177B done
+#7 DONE 0.0s
+
+#8 [builder 1/7] FROM docker.io/library/golang:1.21-alpine@sha256:2414035b086e3c42b99654c8b26e6f5b1b1598080d65fd03c7f499552ff4dc94
+#8 resolve docker.io/library/golang:1.21-alpine@sha256:2414035b086e3c42b99654c8b26e6f5b1b1598080d65fd03c7f499552ff4dc94 done
+#8 sha256:2414035b086e3c42b99654c8b26e6f5b1b1598080d65fd03c7f499552ff4dc94 10.30kB / 10.30kB done
+#8 sha256:8ee9b9e11ef79e314a7584040451a6df8e72a66712e741bf75951e05e587404e 1.92kB / 1.92kB done
+#8 sha256:c2321c7cf7210be837249dba0f3699fad6ddbb5718e70344b28c0d58feff4c0b 2.10kB / 2.10kB done
+#8 sha256:41db7493d1c6f3f26428d119962e3862c14a9e20bb0b8fefc36e7282d015d099 0B / 290.89kB 0.1s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 0B / 67.01MB 0.1s
+#8 sha256:4579008f8500d429ec007d092329191009711942d9380d060c8d9bd24c0c352c 0B / 126B 0.1s
+#8 sha256:4579008f8500d429ec007d092329191009711942d9380d060c8d9bd24c0c352c 126B / 126B 0.3s done
+#8 sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1 0B / 32B 0.3s
+#8 sha256:41db7493d1c6f3f26428d119962e3862c14a9e20bb0b8fefc36e7282d015d099 290.89kB / 290.89kB 0.5s
+#8 sha256:41db7493d1c6f3f26428d119962e3862c14a9e20bb0b8fefc36e7282d015d099 290.89kB / 290.89kB 0.5s done
+#8 sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1 32B / 32B 0.5s done
+#8 extracting sha256:41db7493d1c6f3f26428d119962e3862c14a9e20bb0b8fefc36e7282d015d099 0.0s done
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 5.24MB / 67.01MB 0.8s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 12.58MB / 67.01MB 1.2s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 17.83MB / 67.01MB 1.4s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 25.17MB / 67.01MB 1.7s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 30.41MB / 67.01MB 1.9s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 36.70MB / 67.01MB 2.1s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 42.99MB / 67.01MB 2.3s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 48.23MB / 67.01MB 2.5s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 53.48MB / 67.01MB 2.7s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 57.67MB / 67.01MB 2.9s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 62.91MB / 67.01MB 3.1s
+#8 sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 67.01MB / 67.01MB 3.4s done
+#8 extracting sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 0.1s
+#8 extracting sha256:54bf7053e2d96c2c7f4637ad7580bd64345b3c9fabb163e1fdb8894aea8a9af0 1.5s done
+#8 extracting sha256:4579008f8500d429ec007d092329191009711942d9380d060c8d9bd24c0c352c
+#8 extracting sha256:4579008f8500d429ec007d092329191009711942d9380d060c8d9bd24c0c352c done
+#8 extracting sha256:4f4fb700ef54461cfa02571ae0db9a0dc1e0cdb5577484a6d75e68dc38e8acc1 done
+#8 DONE 5.0s
+
+#9 [builder 2/7] WORKDIR /app
+#9 DONE 0.1s
+
+#10 [builder 3/7] COPY go.mod ./
+#10 DONE 0.0s
+
+#11 [builder 4/7] COPY main.go ./
+#11 DONE 0.0s
+
+#12 [builder 5/7] RUN go mod download
+#12 1.266 go: go.opentelemetry.io/proto/otlp@v1.7.0: module go.opentelemetry.io/proto/otlp@v1.7.0 requires go >= 1.23.0 (running go 1.21.13; GOTOOLCHAIN=local)
+#12 ERROR: process "/bin/sh -c go mod download" did not complete successfully: exit code: 1
+------
+ > [builder 5/7] RUN go mod download:
+1.266 go: go.opentelemetry.io/proto/otlp@v1.7.0: module go.opentelemetry.io/proto/otlp@v1.7.0 requires go >= 1.23.0 (running go 1.21.13; GOTOOLCHAIN=local)
+------
+Dockerfile:6
+--------------------
+   4 |     COPY go.mod ./
+   5 |     COPY main.go ./
+   6 | >>> RUN go mod download
+   7 |     RUN go mod tidy
+   8 |     RUN CGO_ENABLED=0 go build -o mock-otlp-server .
+--------------------
+ERROR: failed to build: failed to solve: process "/bin/sh -c go mod download" did not complete successfully: exit code: 1
+[0;31m[ERROR][0m Failed to build mock OTLP server
+[0;34m[INFO][0m Cleaning up...

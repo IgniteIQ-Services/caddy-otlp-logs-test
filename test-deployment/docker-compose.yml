@@ -1,0 +1,117 @@
+version: '3.8'
+
+services:
+  # Mock OTLP collector
+  otlp-server:
+    build: ./mock-otlp-server
+    image: mock-otlp-server:test
+    networks:
+      - otlp-net
+    ports:
+      - "4317:4317"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+
+  # Caddy proxy with OTLP writer
+  caddy:
+    build:
+      context: ..
+      dockerfile: test-deployment/Dockerfile
+    image: caddy-otlp:test
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    networks:
+      - otlp-net
+    ports:
+      - "8080:80"
+      - "2019:2019"
+    environment:
+      - CADDY_OTLP_DEBUG=true
+    deploy:
+      replicas: 5  # Multiple replicas to test swarm behavior
+      restart_policy:
+        condition: any
+        delay: 5s
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+    depends_on:
+      - otlp-server
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:2019/metrics"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # Simple backend service
+  backend:
+    image: hashicorp/http-echo:latest
+    command: ["-text=Backend Response", "-listen=:8080"]
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 2
+      restart_policy:
+        condition: any
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 64M
+
+  # Echo server for payload testing
+  echo-server:
+    image: ealen/echo-server:latest
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 64M
+
+  # Memory monitor - collects metrics from all services
+  monitor:
+    image: alpine:latest
+    command: >
+      sh -c "
+      apk add --no-cache curl &&
+      echo 'Memory Monitor Started' &&
+      while true; do
+        echo '=== Memory Stats at' $$(date) '===' &&
+        sleep 30
+      done
+      "
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      resources:
+        limits:
+          cpus: '0.1'
+          memory: 32M
+
+networks:
+  otlp-net:
+    driver: overlay
+    attachable: true
+
+configs:
+  caddyfile:
+    file: ./Caddyfile
