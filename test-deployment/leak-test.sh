@@ -224,9 +224,11 @@ mock_logs_count() { # logs the mock received, from its latest [STATS] line
 }
 
 # diagnostics — everything needed to understand the outcome; safe to call
-# on any exit path (never fails, never fakes a number).
+# on any exit path (never fails, never fakes a number). Stderr only: the
+# RESULT line must be the last line the script prints on stdout.
 diagnostics() {
     set +e
+    {
     echo '--- memory samples, in order'
     if [ -n "$SAMPLES_LOG" ] && [ -s "$SAMPLES_LOG" ]; then cat "$SAMPLES_LOG"; else echo '(no samples taken)'; fi
     echo '--- caddy service tasks (state and error)'
@@ -242,6 +244,7 @@ diagnostics() {
     if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 12 "$CADDY_SERVICE" 2>&1 | cut -c1-300; fi
     echo '--- loader logs, last 6 lines'
     if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 6 "$LOADER_SERVICE" 2>&1 | cut -c1-300; fi
+    } 1>&2
     set -e
 }
 

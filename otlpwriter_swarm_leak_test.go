@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -202,6 +203,35 @@ func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
 	require.Greater(t, builds, 0, "the script no longer builds its images")
 	require.Contains(t, string(data), `-f "${RUNROOT}/tree/test-deployment/Dockerfile"`,
 		"the caddy image must be built from the checkout copy's Dockerfile, by its absolute path")
+}
+
+// TestSwarmLeakScriptVerdictIsLastStdoutLine: the verdict is read with
+// grep -E '^RESULT: (LEAK|NO-LEAK|COULD-NOT-RUN) exit=[0-9]+ ' as exactly
+// one line, the last the script prints on stdout, with numbers only — so
+// every RESULT the script prints must match that pattern, the diagnostics
+// sections (printed just before it) and the cleanup messages (printed
+// after it, by the exit trap) must be stderr.
+func TestSwarmLeakScriptVerdictIsLastStdoutLine(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(swarmLeakTestDir, "leak-test.sh"))
+	require.NoError(t, err)
+	script := string(data)
+
+	sites := regexp.MustCompile(`printf 'RESULT: (LEAK|NO-LEAK|COULD-NOT-RUN) exit=[0-9]+ `).FindAllString(script, -1)
+	require.Len(t, sites, 3,
+		"the script must print exactly three RESULT lines (COULD-NOT-RUN, LEAK, NO-LEAK), each matching the grep the verdict is read with")
+
+	start := strings.Index(script, "diagnostics() {")
+	require.GreaterOrEqual(t, start, 0, "no diagnostics() in the script")
+	body := script[start : start+strings.Index(script[start:], "\n}\n")]
+	require.Contains(t, body, "1>&2",
+		"diagnostics runs just before the RESULT line: it must write to stderr, or its sections follow the verdict on stdout")
+
+	for _, m := range []string{
+		`printf '[leak-test] cleanup: removing stack %s (deadline %ss)\n' "$STACK_NAME" "$CLEANUP_DEADLINE" >&2`,
+		`printf '[leak-test] cleanup: leaving the swarm this script initialized\n' >&2`,
+	} {
+		require.Contains(t, script, m, "the cleanup trap prints after the verdict: its messages must go to stderr")
+	}
 }
 
 // TestSwarmLeakScriptSelftest: `bash -n` and `./leak-test.sh selftest` (the
