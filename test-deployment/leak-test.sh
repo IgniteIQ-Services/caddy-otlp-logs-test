@@ -69,7 +69,13 @@ OUTAGE_DURATION="${OUTAGE_DURATION:-210}"        # seconds with the endpoint han
 OUTAGE_SAMPLE_INTERVAL="${OUTAGE_SAMPLE_INTERVAL:-15}"
 OTLP_CONVERGE_TIMEOUT="${OTLP_CONVERGE_TIMEOUT:-90}"
 RECOVERY_WAIT="${RECOVERY_WAIT:-90}"
-LEAK_THRESHOLD_MIB="${LEAK_THRESHOLD_MIB:-64}"
+# 128 MiB: high enough that the fixed writer's normal retention (32 MiB of
+# records plus the Go runtime's larger resident set: 64-66 MiB of growth in
+# the recorded runs) is not a leak, low enough that the writer without the
+# fix (206-217 MiB of growth) cannot pass. 64 MiB, the earlier default, was
+# below the fixed writer's growth: a repaired peak reading would have
+# reported the fixed writer as a leak.
+LEAK_THRESHOLD_MIB="${LEAK_THRESHOLD_MIB:-128}"
 MAX_FAILED_SAMPLES="${MAX_FAILED_SAMPLES:-3}"    # per phase
 CLEANUP_DEADLINE="${CLEANUP_DEADLINE:-150}"      # seconds to tear the stack down
 
@@ -313,15 +319,16 @@ recorded_run_samples() {
         cur == run && /^SAMPLE / { print }' "${SCRIPT_DIR}/leak-test-recorded-samples.txt"
 }
 
-# selftest_recorded_run <run> <slot> <flat-mib> <peak-mib> — feed the
+# selftest_recorded_run <run> <slot> <flat-mib> <peak-mib> <leak|no-leak> — feed the
 # recorded SAMPLE lines of one run through exactly the code the Docker run
 # uses: the docker stats field is parsed by mem_field_to_mib, the sample
 # file is written with take_sample's four columns, the peak is kept by
 # update_outage_peaks (the reading that once stopped at the second column),
-# and the numbers are checked against the run's own recorded samples.
+# the growth is judged by growth_is_leak at the default threshold, and the
+# numbers are checked against the run's own recorded samples.
 # Uses $selftmp (from selftest) as scratch and sets WORK for update_max.
 selftest_recorded_run() {
-    local run="$1" slot="$2" want_flat="$3" want_peak="$4"
+    local run="$1" slot="$2" want_flat="$3" want_peak="$4" want_leak="$5"
     local dir="${selftmp}/${run}.${slot}" line phase rslot usage perc mib flat peak
     mkdir -p "$dir"
     : > "${dir}/sample.now"
@@ -347,7 +354,16 @@ selftest_recorded_run() {
         || { err "run ${run} caddy.${slot}: flat parsed as ${flat}, the run recorded ${want_flat}"; return 1; }
     awk -v a="$peak" -v b="$want_peak" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d < 0.05) }' \
         || { err "run ${run} caddy.${slot}: outage peak kept as ${peak}, the run's highest sample is ${want_peak}"; return 1; }
-    log "selftest: run ${run} caddy.${slot}: flat=${flat} peak=${peak} ok"
+    if [ "$want_leak" = leak ]; then
+        growth_is_leak "$flat" "$peak" "$LEAK_THRESHOLD_MIB" \
+            || { err "run ${run} caddy.${slot}: growth $(awk -v a="$peak" -v b="$flat" 'BEGIN { printf "%.1f", a - b }') MiB must be a leak at the ${LEAK_THRESHOLD_MIB} MiB threshold"; return 1; }
+    else
+        if growth_is_leak "$flat" "$peak" "$LEAK_THRESHOLD_MIB"; then
+            err "run ${run} caddy.${slot}: growth $(awk -v a="$peak" -v b="$flat" 'BEGIN { printf "%.1f", a - b }') MiB must not be a leak at the ${LEAK_THRESHOLD_MIB} MiB threshold"
+            return 1
+        fi
+    fi
+    log "selftest: run ${run} caddy.${slot}: flat=${flat} peak=${peak} (${want_leak}) ok"
     return 0
 }
 
@@ -404,33 +420,21 @@ selftest() {
     mib="$(mem_field_to_mib '104MiB / 256MiB')" || bad=1
     awk -v v="${mib:-0}" 'BEGIN { exit !(v > 103.95 && v < 104.05) }' || { err "104MiB parsed as ${mib:-}"; bad=1; }
 
-    log 'selftest: recorded runs through the sample reading that keeps the peak'
+    log 'selftest: recorded runs through the sample reading, the peak and the verdict'
     # the recorded SAMPLE lines of the lead's two Docker runs (rev: the
     # writer without the fix; tip: the fixed writer) go through the same
-    # parsing, sample file and peak-keeping as a live run; the peaks are
-    # each run's highest recorded sample (rev 227.3/235.4 MiB at 88-92% of
-    # the 256M limit, tip 105.0/106.4 MiB at 41%)
+    # parsing, sample file, peak-keeping and verdict as a live run; the
+    # peaks are each run's highest recorded sample (rev 227.3/235.4 MiB at
+    # 88-92% of the 256M limit, growth 206.1/216.5 MiB -> LEAK; tip
+    # 105.0/106.4 MiB at 41%, growth 64.3/65.4 MiB -> NO-LEAK)
     selftmp="$(mktemp -d "${TMPDIR:-/tmp}/leak-test-selftest.XXXXXX")"
-    selftest_recorded_run rev 1 21.240 227.300 || bad=1
-    selftest_recorded_run rev 2 18.900 235.400 || bad=1
-    selftest_recorded_run tip 1 40.690 105.000 || bad=1
-    selftest_recorded_run tip 2 40.990 106.400 || bad=1
+    selftest_recorded_run rev 1 21.240 227.300 leak || bad=1
+    selftest_recorded_run rev 2 18.900 235.400 leak || bad=1
+    selftest_recorded_run tip 1 40.690 105.000 no-leak || bad=1
+    selftest_recorded_run tip 2 40.990 106.400 no-leak || bad=1
     rm -rf "${selftmp:?}"
 
-    log 'selftest: verdict, both sides'
-    # the leak as measured: flat 78-96 MiB with the endpoint up, 205-237 MiB
-    # during the outage (80-93% of the 256M limit); the fixed writer stays
-    # at 85-107 MiB (33-42%)
-    if growth_is_leak 78.0 205.8 64; then
-        log 'selftest: +127.8 MiB over a 78.0 MiB flat value -> LEAK ok'
-    else
-        err 'a task that grew from 78.0 to 205.8 MiB must be a leak'; bad=1
-    fi
-    if growth_is_leak 85.0 107.0 64; then
-        err 'a task that grew from 85.0 to 107.0 MiB (within 64 MiB) must not be a leak'; bad=1
-    else
-        log 'selftest: +22.0 MiB over a 85.0 MiB flat value -> no leak ok'
-    fi
+    log 'selftest: verdict, both sides (the recorded runs above judge it)'
 
     log 'selftest: task rows (killed, replaced or not running)'
     local dead
