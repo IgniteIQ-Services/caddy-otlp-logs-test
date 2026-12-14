@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"bytes"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -22,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
@@ -152,6 +155,11 @@ type otlpWriter struct {
 	walMu     sync.Mutex
 	walPath   string
 	walBroken bool // Track if WAL is in broken state
+	// replaying is set while replayWAL streams the file into the batch;
+	// pendingTruncate records that an export succeeded meanwhile. The
+	// base truncated the whole file from under the replay.
+	replaying       atomic.Bool
+	pendingTruncate atomic.Bool
 
 	// Batching
 	mu            sync.Mutex
@@ -474,6 +482,14 @@ func (ow *otlpWriter) initTelemetry() {
 	if err != nil {
 		ow.debugf("failed to create dropped_logs metric: %v", err)
 	}
+	ow.walReplaySkipped, err = ow.meter.Int64Counter(
+		"otlp_logs_wal_replay_skipped_total",
+		metric.WithDescription("Number of WAL lines skipped during replay because they could not be decoded"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create wal_replay_skipped metric: %v", err)
+	}
 
 	ow.retryAttempts, err = ow.meter.Int64Counter(
 		"otlp_retry_attempts_total",
@@ -735,8 +751,11 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 		}
 	}
 
-	// Marshal record to JSON (simple format)
-	data, err := json.Marshal(record)
+	// One codec writes and reads the WAL: protojson, the same mapping the
+	// protobuf defines. (The base wrote encoding/json of the record, which
+	// its own replay could not decode back - oneof wrapper fields like
+	// body.Value are opaque to encoding/json - so every WAL line was lost.)
+	data, err := protojson.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -1094,8 +1113,14 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 
 	span.SetStatus(codes.Ok, "export successful")
 
-	// On success, truncate WAL
-	ow.truncateWAL()
+	// On success, truncate WAL - unless a replay is streaming the file into
+	// the batch: the file still holds lines not yet taken. The replay
+	// truncates once it has handed everything over.
+	if ow.replaying.Load() {
+		ow.pendingTruncate.Store(true)
+	} else {
+		ow.truncateWAL()
+	}
 	return nil
 }
 
@@ -1137,7 +1162,12 @@ func (ow *otlpWriter) truncateWAL() {
 	ow.debugf("WAL truncated successfully")
 }
 
-// replayWAL replays unsent logs from the WAL
+// replayWAL replays unsent logs from the WAL, streaming them through the
+// bounded batch: a WAL far larger than the retention bound never sits in
+// memory as a whole. A line the codec cannot decode is skipped and counted
+// in otlp_logs_wal_replay_skipped_total, with one warning for the whole
+// replay - that includes lines written by the encoding/json codec of the
+// base commit, which cannot be decoded and are reported, not replayed.
 func (ow *otlpWriter) replayWAL() {
 	// Check if we're shutting down
 	select {
@@ -1157,10 +1187,18 @@ func (ow *otlpWriter) replayWAL() {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	var records []*logspb.LogRecord
+	// While this runs, successful exports defer their truncation: the file
+	// still holds every line not yet taken into the batch.
+	ow.replaying.Store(true)
+	defer ow.replaying.Store(false)
 
-	for scanner.Scan() {
+	// ReadBytes has no line-length limit (the base's bufio.Scanner stopped
+	// the whole replay at its default 64 KiB); lines as long as the WAL
+	// size limit itself survive.
+	reader := bufio.NewReader(f)
+	var skipped int
+
+	for {
 		// Check for shutdown signal periodically
 		select {
 		case <-ow.stopCh:
@@ -1169,35 +1207,64 @@ func (ow *otlpWriter) replayWAL() {
 		default:
 		}
 
-		var record logspb.LogRecord
-		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
-			continue // Skip invalid entries
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			record := &logspb.LogRecord{}
+			if err := protojson.Unmarshal(bytes.TrimRight(line, "\r\n"), record); err != nil {
+				skipped++
+			} else {
+				// Backpressure, never a drop: a WAL record must not be lost
+				// to the memory bound. addRecord reports false while the
+				// batch is full; the space frees as exports drain it.
+				for !ow.addRecord(record, true) {
+					select {
+					case <-ow.stopCh:
+						ow.debugf("WAL replay aborted while the batch was full")
+						return
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+			}
 		}
-		records = append(records, &record)
+		if readErr != nil {
+			break // io.EOF (or a read error): nothing more to replay
+		}
 	}
 
-	if len(records) == 0 {
-		return
-	}
-
-	ow.infof("Replaying %d logs from WAL", len(records))
-
-	// Add replayed records to batch
-	for _, record := range records {
-		// Check for shutdown before each batch addition
-		select {
-		case <-ow.stopCh:
-			ow.debugf("WAL replay aborted during batch addition")
-			return
-		default:
+	if skipped > 0 {
+		if ow.walReplaySkipped != nil {
+			ow.walReplaySkipped.Add(context.Background(), int64(skipped),
+				metric.WithAttributes(attribute.String("reason", "undecodable_line")))
 		}
-		ow.addToBatch(record)
+		ow.warnf("WAL replay: skipped %d undecodable line(s); they cannot be exported", skipped)
 	}
 
 	// Trigger send
 	select {
 	case ow.batchCh <- struct{}{}:
 	default:
+	}
+
+	// An export that succeeded during the replay asked for a truncation;
+	// do it only once everything read from the WAL has left the writer, so
+	// no record that still exists only in the WAL is erased. (Residual, as
+	// at the base: the truncate empties the whole file, so records dropped
+	// from memory during the replay are erased here too.)
+	if ow.pendingTruncate.Load() {
+		for {
+			ow.mu.Lock()
+			drained := len(ow.batch) == 0 && ow.inflightBytes == 0
+			ow.mu.Unlock()
+			if drained {
+				ow.truncateWAL()
+				break
+			}
+			select {
+			case <-ow.stopCh:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
 	}
 }
 
