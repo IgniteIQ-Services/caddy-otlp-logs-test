@@ -64,6 +64,11 @@ const maxRetainedBytes = 32 << 20 // 32 MiB
 // ResourceExhausted at the collector however often it was retried.
 const maxExportRequestBytes = 4 << 20 // 4 MiB
 
+// finalFlushTimeout bounds the Close-time flush, so Close returns within
+// seconds even against an endpoint that accepts connections and never
+// answers; whatever is not sent by then stays in the WAL.
+const finalFlushTimeout = 2 * time.Second
+
 // dropWarnInterval rate-limits the drop warning: at the base every single
 // drop wrote its own warning line, which at swarm log rates flooded stderr
 // and allocated memory on its own.
@@ -157,6 +162,11 @@ type otlpWriter struct {
 	stopCh        chan struct{}
 	wg            sync.WaitGroup
 	closed        bool
+	// sendCtx is cancelled as soon as Close starts, so an in-flight send
+	// (including its retry delays) cannot hold Close behind a full retry
+	// cycle against an endpoint that never answers.
+	sendCtx    context.Context
+	sendCancel context.CancelFunc
 
 	// Rate-limited drop warning state
 	dropMu       sync.Mutex
@@ -376,6 +386,10 @@ func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
 		ow.closeWAL()
 		return nil, fmt.Errorf("failed to initialize gRPC: %w", err)
 	}
+
+	// Sends live under a context Close can cancel; the WAL keeps whatever
+	// is abandoned mid-send.
+	ow.sendCtx, ow.sendCancel = context.WithCancel(context.Background())
 
 	// Start batch processor
 	ow.wg.Add(1)
@@ -830,16 +844,34 @@ func (ow *otlpWriter) processBatches() {
 	defer ticker.Stop()
 
 	for {
+		// Shutdown wins over any pending tick or signal: a buffered tick
+		// must not start another full retry cycle after Close.
+		select {
+		case <-ow.stopCh:
+			ow.finalFlush()
+			return
+		default:
+		}
+
 		select {
 		case <-ow.batchCh:
-			ow.sendBatchWithRetry(context.Background())
+			ow.sendBatchWithRetry(ow.sendCtx)
 		case <-ticker.C:
-			ow.sendBatchWithRetry(context.Background())
+			ow.sendBatchWithRetry(ow.sendCtx)
 		case <-ow.stopCh:
-			ow.sendBatchWithRetry(context.Background()) // Final flush
+			ow.finalFlush()
 			return
 		}
 	}
+}
+
+// finalFlush drains what is left with a deadline: Close must return within
+// seconds even against an endpoint that accepts connections and never
+// answers; whatever is not sent stays in the WAL.
+func (ow *otlpWriter) finalFlush() {
+	flushCtx, cancel := context.WithTimeout(context.Background(), finalFlushTimeout)
+	defer cancel()
+	ow.sendBatchWithRetry(flushCtx)
 }
 
 // sendBatchWithRetry sends a batch with retry logic. The context bounds the
@@ -1179,8 +1211,12 @@ func (ow *otlpWriter) Close() error {
 	ow.closed = true
 	ow.mu.Unlock()
 
-	// Stop batch processor
+	// Stop batch processor; cancelling the send context first stops any
+	// in-flight export (and its retry delays) at once.
 	close(ow.stopCh)
+	if ow.sendCancel != nil {
+		ow.sendCancel()
+	}
 	ow.wg.Wait()
 
 	// Close batchCh to release resources (no more writes will happen after wg.Wait())
