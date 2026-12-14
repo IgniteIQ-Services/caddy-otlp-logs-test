@@ -1150,6 +1150,15 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("invalid max_wal_size: %v", err)
 				}
 				w.MaxWALSize = size
+			case "retry_delay":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid retry_delay duration: %v", err)
+				}
+				w.RetryDelay = caddy.Duration(dur)
 			case "batch_timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
