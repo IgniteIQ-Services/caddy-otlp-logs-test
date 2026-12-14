@@ -1,0 +1,33 @@
+{
+	admin :2019
+	debug
+}
+
+:80 {
+	log {
+		format json
+		output otlp {
+			endpoint otlp:4317
+			protocol grpc
+			insecure true
+			service_name caddy-leak-test
+			batch_size 50
+			batch_timeout 2s
+			max_retries 3
+			wal_path /var/lib/caddy/otlp-wal
+			debug
+		}
+	}
+
+	handle /health {
+		respond "OK" 200
+	}
+
+	handle /test/* {
+		respond "Request accepted" 200
+	}
+
+	handle {
+		respond "Backend" 200
+	}
+}

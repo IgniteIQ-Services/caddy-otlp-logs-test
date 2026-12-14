@@ -1,0 +1,100 @@
+version: '3.8'
+
+# Stack for the memory leak test (leak-test.sh). It is deliberately similar to
+# docker-compose.yml but:
+#   - it publishes NO ports to the host (the swarm routing mesh would publish
+#     on every interface; the load is generated inside the stack instead),
+#   - it runs 1 Caddy replica instead of 5, with the WAL on a volume: the
+#     writable layer of a task container is lost when the task is replaced, so
+#     without a volume the WAL replay this test exercises could never happen
+#     (and two replicas would share one local volume on this single node).
+services:
+  # Mock OTLP collector (same image as the main suite).
+  otlp:
+    build: ./mock-otlp-server
+    image: mock-otlp-server:test
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  # Caddy with the OTLP log writer under test.
+  caddy:
+    build:
+      context: ..
+      dockerfile: test-deployment/Dockerfile
+    image: caddy-otlp:test
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - wal:/var/lib/caddy
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+  # Load generator: sends requests with ~2 KB URLs (so each access log record
+  # is a few KB) to Caddy from inside the stack, and logs a heartbeat with the
+  # number of successful requests every 10 seconds.
+  loader:
+    image: alpine:3
+    command:
+      - sh
+      - -c
+      - |
+        PAD=$$(head -c 2048 /dev/zero | tr '\0' 'A')
+        echo "loader: waiting for caddy /health"
+        until wget -q -O /dev/null http://caddy/health; do sleep 1; done
+        echo "loader: caddy healthy, starting load"
+        : > /tmp/hits
+        (while true; do sleep 10; echo "loader heartbeat sent=$$(wc -l < /tmp/hits 2>/dev/null || echo 0)"; done) &
+        i=0
+        while true; do
+          for w in 1 2 3 4 5 6 7 8; do
+            (wget -q -O /dev/null "http://caddy/test/$$w?i=$$i&pad=$$PAD" && echo ok >> /tmp/hits) &
+          done
+          wait
+          i=$$((i+1))
+          sleep 0.02
+        done
+    networks:
+      - otlp-net
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: any
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 64M
+
+networks:
+  otlp-net:
+    driver: overlay
+    attachable: true
+
+volumes:
+  wal:
+
+configs:
+  caddyfile:
+    # Same writer settings as ./Caddyfile. The directives max_batch_size,
+    # max_wal_size and retry_delay are left out because the module's Caddyfile
+    # parser rejects them today ("unrecognized subdirective"); their defaults
+    # (10000 records, 100 MB, 1s) are exactly the values ./Caddyfile sets.
+    file: ./Caddyfile.leak-test
