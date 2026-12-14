@@ -1188,7 +1188,20 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				w.MaxRetries = retries
 			case "insecure":
-				w.Insecure = true
+				// Optional true/false like the debug option; a bare
+				// `insecure` keeps its old meaning (true).
+				if d.NextArg() {
+					val := d.Val()
+					if val == "true" {
+						w.Insecure = true
+					} else if val == "false" {
+						w.Insecure = false
+					} else {
+						return d.Errf("insecure must be 'true' or 'false', got '%s'", val)
+					}
+				} else {
+					w.Insecure = true
+				}
 			case "compression":
 				if !d.NextArg() {
 					return d.ArgErr()
