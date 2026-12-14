@@ -144,6 +144,21 @@ update_max() { # <slot> <mib> — keep the highest outage sample per slot
     fi
 }
 
+# update_outage_peaks <sample-file> — read the four columns take_sample
+# writes (slot, MiB, the raw MemUsage text, the percent) and keep the
+# highest outage sample per slot. Reading only two of the four columns made
+# the rest of the line the "number" (mib held
+# `227.300<TAB>227.3MiB / 256MiB<TAB>88.80%`), so update_max's comparison
+# compared strings: `227.3...` sorts before `60.71...`, the first sample
+# stayed the "peak" and every run was reported NO-LEAK.
+update_outage_peaks() {
+    local slot mib
+    while IFS=$'\t' read -r slot mib _; do
+        [ -n "$slot" ] || continue
+        update_max "$slot" "$mib"
+    done < "$1"
+}
+
 slot_is_flat() { # <slot> — last FLAT_WINDOW samples within FLAT_TOLERANCE_MIB
     local f="${WORK}/hist.flat.$1"
     [ -s "$f" ] || return 1
@@ -287,15 +302,64 @@ cleanup() {
     exit "$rc"
 }
 
-# ---------------------------------------------------------------- selftest
+# ------------------------------------------------------------- selftest
+
+# recorded_run_samples <run> — the SAMPLE lines of one recorded run
+# (leak-test-recorded-samples.txt: the lead's two Docker runs of this
+# test, copied verbatim from their logs, which the file names).
+recorded_run_samples() {
+    awk -v run="$1" '
+        /^# run / { cur = $3; sub(/:$/, "", cur) }
+        cur == run && /^SAMPLE / { print }' "${SCRIPT_DIR}/leak-test-recorded-samples.txt"
+}
+
+# selftest_recorded_run <run> <slot> <flat-mib> <peak-mib> — feed the
+# recorded SAMPLE lines of one run through exactly the code the Docker run
+# uses: the docker stats field is parsed by mem_field_to_mib, the sample
+# file is written with take_sample's four columns, the peak is kept by
+# update_outage_peaks (the reading that once stopped at the second column),
+# and the numbers are checked against the run's own recorded samples.
+# Uses $selftmp (from selftest) as scratch and sets WORK for update_max.
+selftest_recorded_run() {
+    local run="$1" slot="$2" want_flat="$3" want_peak="$4"
+    local dir="${selftmp}/${run}.${slot}" line phase rslot usage perc mib flat peak
+    mkdir -p "$dir"
+    : > "${dir}/sample.now"
+    while IFS= read -r line; do
+        phase="$(printf '%s' "$line" | sed -n 's/^SAMPLE \([a-z]*\) t=.*/\1/p')"
+        rslot="$(printf '%s' "$line" | sed -n 's/^SAMPLE [a-z]* t=[0-9]*s caddy\.\([0-9]*\) mem=.*/\1/p')"
+        usage="$(printf '%s' "$line" | sed -n 's/^SAMPLE [a-z]* t=[0-9]*s caddy\.[0-9]* mem=[0-9.]*MiB (\([^,)]*\), .*/\1/p')"
+        perc="$(printf '%s' "$line" | sed -n 's/^SAMPLE [a-z]* t=[0-9]*s caddy\.[0-9]* mem=[0-9.]*MiB ([^,)]*, \([0-9.]*%\)).*/\1/p')"
+        mib="$(mem_field_to_mib "$usage")" || { err "recorded line did not parse: ${line}"; return 1; }
+        if [ "$phase" = flat ]; then
+            printf '%s\n' "$mib" >> "${dir}/hist.flat.${rslot}"
+        else
+            printf '%s\t%s\t%s\t%s\n' "$rslot" "$mib" "$usage" "$perc" >> "${dir}/sample.now"
+        fi
+    done < <(recorded_run_samples "$run")
+    [ -s "${dir}/hist.flat.${slot}" ] || { err "no recorded flat sample for run ${run} caddy.${slot}"; return 1; }
+    [ -s "${dir}/sample.now" ] || { err "no recorded outage samples for run ${run}"; return 1; }
+    WORK="$dir"
+    update_outage_peaks "${dir}/sample.now"
+    flat="$(tail -1 "${dir}/hist.flat.${slot}")"
+    peak="$(tail -1 "${dir}/outagemax.${slot}")"
+    awk -v a="$flat" -v b="$want_flat" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d < 0.05) }' \
+        || { err "run ${run} caddy.${slot}: flat parsed as ${flat}, the run recorded ${want_flat}"; return 1; }
+    awk -v a="$peak" -v b="$want_peak" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d < 0.05) }' \
+        || { err "run ${run} caddy.${slot}: outage peak kept as ${peak}, the run's highest sample is ${want_peak}"; return 1; }
+    log "selftest: run ${run} caddy.${slot}: flat=${flat} peak=${peak} ok"
+    return 0
+}
 
 selftest() {
-    local bad=0 mib
+    local bad=0 mib selftmp
 
     log 'selftest: files'
     [ -f "$COMPOSE_FILE" ] || { err "missing $COMPOSE_FILE"; bad=1; }
     [ -f "$CADDYFILE" ] || { err "missing $CADDYFILE"; bad=1; }
     [ -f "${SCRIPT_DIR}/mock-otlp-server/main.go" ] || { err "missing mock-otlp-server/main.go"; bad=1; }
+    [ -f "${SCRIPT_DIR}/leak-test-recorded-samples.txt" ] \
+        || { err "missing leak-test-recorded-samples.txt (the lead's recorded runs)"; bad=1; }
     grep -q 'endpoint otlp-server:4317' "$CADDYFILE" \
         || { err "$CADDYFILE does not use endpoint otlp-server:4317"; bad=1; }
     grep -q 'MOCK_DISABLE_SCENARIOS=1' "$COMPOSE_FILE" \
@@ -335,6 +399,23 @@ selftest() {
     fi
     [ "$(slot_of_name 'otlpleaktest_caddy.2.8qy2851v2pymb74r8xf141riu')" = '2' ] \
         || { err 'slot_of_name of a recorded container name failed'; bad=1; }
+    mib="$(mem_field_to_mib '227.3MiB / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 227.25 && v < 227.35) }' || { err "227.3MiB parsed as ${mib:-}"; bad=1; }
+    mib="$(mem_field_to_mib '104MiB / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 103.95 && v < 104.05) }' || { err "104MiB parsed as ${mib:-}"; bad=1; }
+
+    log 'selftest: recorded runs through the sample reading that keeps the peak'
+    # the recorded SAMPLE lines of the lead's two Docker runs (rev: the
+    # writer without the fix; tip: the fixed writer) go through the same
+    # parsing, sample file and peak-keeping as a live run; the peaks are
+    # each run's highest recorded sample (rev 227.3/235.4 MiB at 88-92% of
+    # the 256M limit, tip 105.0/106.4 MiB at 41%)
+    selftmp="$(mktemp -d "${TMPDIR:-/tmp}/leak-test-selftest.XXXXXX")"
+    selftest_recorded_run rev 1 21.240 227.300 || bad=1
+    selftest_recorded_run rev 2 18.900 235.400 || bad=1
+    selftest_recorded_run tip 1 40.690 105.000 || bad=1
+    selftest_recorded_run tip 2 40.990 106.400 || bad=1
+    rm -rf "${selftmp:?}"
 
     log 'selftest: verdict, both sides'
     # the leak as measured: flat 78-96 MiB with the endpoint up, 205-237 MiB
@@ -496,10 +577,7 @@ main() {
     while [ $((SECONDS - start)) -lt "$OUTAGE_DURATION" ]; do
         sleep "$OUTAGE_SAMPLE_INTERVAL"
         if take_sample 'outage' "$((SECONDS - start))"; then
-            while IFS=$'\t' read -r slot mib; do
-                [ -n "$slot" ] || continue
-                update_max "$slot" "$mib"
-            done < "${WORK}/sample.now"
+            update_outage_peaks "${WORK}/sample.now"
         else
             note_failed_sample 'outage'
         fi
