@@ -105,23 +105,25 @@ type otlpWriter struct {
 	closeOnce sync.Once
 
 	// WAL
-	walFile   *os.File
-	walMu     sync.Mutex
-	walPath   string
-	walBroken bool       // Track if WAL is in broken state
-	walEnd    int64      // Current WAL size (append offset), guarded by walMu
-	sentOffset int64     // Bytes of the WAL durably exported, guarded by walMu
+	walFile    *os.File
+	walMu      sync.Mutex
+	walPath    string
+	walBroken  bool       // Track if WAL is in broken state
+	walEnd     int64      // Current WAL size (append offset), guarded by walMu
+	sentOffset int64      // Bytes of the WAL durably exported, guarded by walMu
 
 	// Batching
-	mu            sync.Mutex
-	batch         []*logspb.LogRecord
-	batchBytes    int64 // Estimated bytes held by the current batch
-	batchStartWAL int64 // WAL offset where the current batch begins
-	batchMaxWALEnd int64 // Highest WAL offset covered by the current batch
-	batchCh       chan struct{}
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
-	closed        bool
+	mu              sync.Mutex
+	batch           []*logspb.LogRecord
+	batchBytes      int64               // Estimated bytes held by the current batch
+	batchStartWAL   int64               // WAL offset where the current batch begins
+	batchMaxWALEnd  int64               // End of the contiguous WAL range the batch covers
+	batchFull       bool                // Byte cap rejected a record: refuse more until the flush
+	batchContiguous bool                // [batchStartWAL, batchMaxWALEnd) has no gaps
+	batchCh         chan struct{}
+	stopCh          chan struct{}
+	wg              sync.WaitGroup
+	closed          bool
 
 	// Telemetry
 	tracer         trace.Tracer
@@ -785,7 +787,18 @@ const recordOverhead = 64
 // addToBatch adds a record to the current batch. walStart/walEnd are the
 // byte range the record occupies in the WAL, tracked so a successful batch
 // send can advance the durable sent offset over exactly the records it
-// exported.
+// exported. Two guards keep that bookkeeping lossless:
+//
+//   - When a cap (record count or estimated bytes) rejects a record, the
+//     batch is full: no further record is admitted until the flush detaches
+//     it, so a later, smaller record can never join a batch whose flushed
+//     range would then skip the rejected record's WAL bytes.
+//   - batchMaxWALEnd only covers a contiguous WAL range starting at
+//     batchStartWAL. A record appended out of order (concurrent writers) or
+//     after a rejected one marks the batch non-contiguous and stops the
+//     range at the last contiguous end, so advanceSentOffset never jumps
+//     over unsent bytes; the streaming drain re-exports whatever the batch
+//     could not vouch for (at-least-once, never loss).
 func (ow *otlpWriter) addToBatch(record *logspb.LogRecord, walStart, walEnd int64) {
 	ow.mu.Lock()
 	defer ow.mu.Unlock()
@@ -810,7 +823,11 @@ func (ow *otlpWriter) addToBatch(record *logspb.LogRecord, walStart, walEnd int6
 		}
 		return
 	}
-	if ow.config.MaxBatchBytes > 0 && len(ow.batch) > 0 && ow.batchBytes+size > ow.config.MaxBatchBytes {
+	if ow.batchFull {
+		// The byte cap already rejected a record for this batch: keep
+		// refusing records (they stay durable in the WAL) until the flush
+		// empties the batch, so a smaller record cannot extend the flushed
+		// range past the rejected record's WAL bytes.
 		if ow.droppedLogs != nil {
 			ctx := context.Background()
 			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
@@ -819,12 +836,39 @@ func (ow *otlpWriter) addToBatch(record *logspb.LogRecord, walStart, walEnd int6
 		}
 		return
 	}
+	if ow.config.MaxBatchBytes > 0 && len(ow.batch) > 0 && ow.batchBytes+size > ow.config.MaxBatchBytes {
+		// Freeze the batch at the byte cap and flush it promptly: the
+		// rejected record is durable in the WAL, and the streaming drain
+		// delivers it (and anything refused while frozen) after this batch.
+		ow.batchFull = true
+		if ow.droppedLogs != nil {
+			ctx := context.Background()
+			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("reason", "max_batch_bytes_exceeded"),
+			))
+		}
+		select {
+		case ow.batchCh <- struct{}{}:
+		default:
+		}
+		return
+	}
 
 	if len(ow.batch) == 0 {
 		ow.batchStartWAL = walStart
 		ow.batchMaxWALEnd = walEnd
-	} else if walEnd > ow.batchMaxWALEnd {
+		ow.batchContiguous = walEnd > walStart
+	} else if ow.batchContiguous && walStart == ow.batchMaxWALEnd {
+		// Contiguous extension: the batch still vouches for every byte in
+		// [batchStartWAL, walEnd).
 		ow.batchMaxWALEnd = walEnd
+	} else {
+		// Gap (concurrent writers, or a WAL write failure returned a
+		// zero-width range): stop the flushable range at the last
+		// contiguous end. Records past the gap are still exported with the
+		// batch, but the sent offset is never advanced over the gap - the
+		// drain re-exports from there.
+		ow.batchContiguous = false
 	}
 	ow.batchBytes += size
 	ow.batch = append(ow.batch, record)
@@ -887,6 +931,8 @@ func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	ow.batchBytes = 0
 	ow.batchStartWAL = 0
 	ow.batchMaxWALEnd = 0
+	ow.batchFull = false
+	ow.batchContiguous = true
 	ow.mu.Unlock()
 
 	err := ow.sendChunk(ctx, batch)
@@ -1111,9 +1157,13 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 }
 
 // advanceSentOffset marks [start, end) of the WAL as durably exported and
-// compacts the file when it is safe. The batch/drain callers only advance
-// when their range is contiguous with the current offset, so records never
-// jump over unsent bytes.
+// compacts the file when it is safe. Two guards make this lossless:
+// addToBatch freezes a batch whose cap rejected a record and never extends
+// batchMaxWALEnd across a gap, so callers only pass ranges their batch
+// covered contiguously; and this function only advances when the range is
+// contiguous with the current offset. The sent offset therefore never
+// jumps over unsent bytes - anything a batch could not vouch for is
+// re-exported by the streaming drain (at-least-once).
 func (ow *otlpWriter) advanceSentOffset(start, end int64) {
 	ow.walMu.Lock()
 	defer ow.walMu.Unlock()
