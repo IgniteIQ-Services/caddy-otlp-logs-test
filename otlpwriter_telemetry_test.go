@@ -3,6 +3,7 @@ package otlplogs
 
 import (
 	"context"
+	"path/filepath"
 	"net"
 	"sync"
 	"testing"
@@ -61,6 +62,7 @@ func TestTelemetryWriteSpan(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    10,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 		ServiceName:  "test-service",
 	}
 
@@ -137,6 +139,7 @@ func TestTelemetryBatchExportSpans(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    5,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 	}
 
 	err := w.Provision(caddy.Context{})
@@ -216,6 +219,7 @@ func TestTelemetryErrorRecording(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    1,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 		Timeout:      caddy.Duration(5 * time.Second), // Set explicit timeout
 		MaxRetries:   0, // No retries for this test
 	}
@@ -283,6 +287,7 @@ func TestTelemetryMetrics(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    2,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 	}
 
 	err := w.Provision(caddy.Context{})
@@ -350,6 +355,7 @@ func TestTelemetryTraceContextPropagation(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    1,
 		BatchTimeout: caddy.Duration(100 * time.Millisecond),
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 		Timeout:      caddy.Duration(5 * time.Second), // Set explicit timeout
 	}
 
@@ -428,6 +434,7 @@ func TestTelemetryDroppedLogsMetric(t *testing.T) {
 		Insecure:     true,
 		BatchSize:    100,
 		BatchTimeout: caddy.Duration(5 * time.Second), // Long timeout to avoid batch sends
+		WALPath:      filepath.Join(t.TempDir(), "wal"),
 	}
 
 	// Provision to set defaults including WAL path

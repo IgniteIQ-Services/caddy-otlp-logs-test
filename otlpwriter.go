@@ -16,7 +16,6 @@ import (
 	"bytes"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -155,11 +154,15 @@ type otlpWriter struct {
 	walMu     sync.Mutex
 	walPath   string
 	walBroken bool // Track if WAL is in broken state
-	// replaying is set while replayWAL streams the file into the batch;
-	// pendingTruncate records that an export succeeded meanwhile. The
-	// base truncated the whole file from under the replay.
-	replaying       atomic.Bool
-	pendingTruncate atomic.Bool
+	// replayMu guards the truncation handover between replayWAL and
+	// successful exports: replaying is set while replayWAL streams the file
+	// into the batch and pendingTruncate records that an export succeeded
+	// meanwhile - without the lock an export could set the flag after the
+	// replay had already looked, and nobody would truncate. The base
+	// truncated the whole file from under the replay.
+	replayMu        sync.Mutex
+	replaying       bool
+	pendingTruncate bool
 
 	// Batching
 	mu            sync.Mutex
@@ -403,11 +406,18 @@ func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
 	ow.wg.Add(1)
 	go ow.processBatches()
 
-	// Replay WAL on startup - track with WaitGroup
+	// Replay WAL on startup - track with WaitGroup. The replay frontier is
+	// the file size right now, before this writer can accept any write:
+	// the Write path adds every new record to the batch itself, so
+	// replaying past the frontier would export new records twice.
+	replayLimit := int64(0)
+	if info, err := os.Stat(ow.walPath); err == nil {
+		replayLimit = info.Size()
+	}
 	ow.wg.Add(1)
 	go func() {
 		defer ow.wg.Done()
-		ow.replayWAL()
+		ow.replayWAL(replayLimit)
 	}()
 
 	return ow, nil
@@ -1115,10 +1125,15 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 
 	// On success, truncate WAL - unless a replay is streaming the file into
 	// the batch: the file still holds lines not yet taken. The replay
-	// truncates once it has handed everything over.
-	if ow.replaying.Load() {
-		ow.pendingTruncate.Store(true)
-	} else {
+	// truncates once it has handed everything over. The handover is atomic
+	// under replayMu, so exactly one side truncates.
+	ow.replayMu.Lock()
+	replaying := ow.replaying
+	if replaying {
+		ow.pendingTruncate = true
+	}
+	ow.replayMu.Unlock()
+	if !replaying {
 		ow.truncateWAL()
 	}
 	return nil
@@ -1168,7 +1183,7 @@ func (ow *otlpWriter) truncateWAL() {
 // in otlp_logs_wal_replay_skipped_total, with one warning for the whole
 // replay - that includes lines written by the encoding/json codec of the
 // base commit, which cannot be decoded and are reported, not replayed.
-func (ow *otlpWriter) replayWAL() {
+func (ow *otlpWriter) replayWAL(replayLimit int64) {
 	// Check if we're shutting down
 	select {
 	case <-ow.stopCh:
@@ -1187,18 +1202,38 @@ func (ow *otlpWriter) replayWAL() {
 	}
 	defer f.Close()
 
+	if replayLimit == 0 {
+		return
+	}
+
 	// While this runs, successful exports defer their truncation: the file
 	// still holds every line not yet taken into the batch.
-	ow.replaying.Store(true)
-	defer ow.replaying.Store(false)
+	ow.replayMu.Lock()
+	ow.replaying = true
+	ow.replayMu.Unlock()
+	defer func() {
+		ow.replayMu.Lock()
+		ow.replaying = false
+		truncate := ow.pendingTruncate
+		ow.pendingTruncate = false
+		ow.replayMu.Unlock()
+		if truncate {
+			ow.drainAndTruncate()
+		}
+	}()
 
 	// ReadBytes has no line-length limit (the base's bufio.Scanner stopped
 	// the whole replay at its default 64 KiB); lines as long as the WAL
 	// size limit itself survive.
 	reader := bufio.NewReader(f)
 	var skipped int
+	var consumed int64
 
 	for {
+		if consumed >= replayLimit {
+			break // reached the frontier: the rest belongs to this run
+		}
+
 		// Check for shutdown signal periodically
 		select {
 		case <-ow.stopCh:
@@ -1208,6 +1243,7 @@ func (ow *otlpWriter) replayWAL() {
 		}
 
 		line, readErr := reader.ReadBytes('\n')
+		consumed += int64(len(line))
 		if len(line) > 0 {
 			record := &logspb.LogRecord{}
 			if err := protojson.Unmarshal(bytes.TrimRight(line, "\r\n"), record); err != nil {
@@ -1245,25 +1281,26 @@ func (ow *otlpWriter) replayWAL() {
 	default:
 	}
 
-	// An export that succeeded during the replay asked for a truncation;
-	// do it only once everything read from the WAL has left the writer, so
-	// no record that still exists only in the WAL is erased. (Residual, as
-	// at the base: the truncate empties the whole file, so records dropped
-	// from memory during the replay are erased here too.)
-	if ow.pendingTruncate.Load() {
-		for {
-			ow.mu.Lock()
-			drained := len(ow.batch) == 0 && ow.inflightBytes == 0
-			ow.mu.Unlock()
-			if drained {
-				ow.truncateWAL()
-				break
-			}
-			select {
-			case <-ow.stopCh:
-				return
-			case <-time.After(20 * time.Millisecond):
-			}
+}
+
+// drainAndTruncate waits until everything the replay took from the WAL has
+// left the writer, then truncates - so no record that still exists only in
+// the WAL is erased. (Residual, as at the base: the truncate empties the
+// whole file, so records dropped from memory during the replay are erased
+// here too.)
+func (ow *otlpWriter) drainAndTruncate() {
+	for {
+		ow.mu.Lock()
+		drained := len(ow.batch) == 0 && ow.inflightBytes == 0
+		ow.mu.Unlock()
+		if drained {
+			ow.truncateWAL()
+			return
+		}
+		select {
+		case <-ow.stopCh:
+			return
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 }
