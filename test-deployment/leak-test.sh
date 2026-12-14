@@ -223,6 +223,24 @@ mock_logs_count() { # logs the mock received, from its latest [STATS] line
         | grep -o 'Logs: [0-9]*' | tail -1 | grep -o '[0-9]*$' || true
 }
 
+# otlp_task_logs <task-id> [tail] — the service log lines of ONE task of
+# the mock OTLP service. `docker service logs` prefixes every line with the
+# task's name (otlpleaktest_otlp-server.1.<task-id>@node), and the service's
+# last lines are not the current task's: the script restarts the service
+# with `docker service update`, and the old task's lines (its shutdown, its
+# [STATS] tickers) stay in the log. Filter on the task id the service ps
+# listing gave.
+otlp_task_logs() {
+    docker service logs --tail "${2:-20}" "$OTLP_SERVICE" 2>/dev/null | grep -F "$1" || true
+}
+
+# mock_logs_count_of_task <task-id> — Logs: N from that task's latest
+# [STATS] line (the mock prints one every 10 s).
+mock_logs_count_of_task() {
+    otlp_task_logs "$1" 40 | grep -F '[STATS]' | tail -1 \
+        | grep -o 'Logs: [0-9]*' | grep -o '[0-9]*$' || true
+}
+
 # diagnostics — everything needed to understand the outcome; safe to call
 # on any exit path (never fails, never fakes a number). Stderr only: the
 # RESULT line must be the last line the script prints on stdout.
@@ -233,10 +251,16 @@ diagnostics() {
     if [ -n "$SAMPLES_LOG" ] && [ -s "$SAMPLES_LOG" ]; then cat "$SAMPLES_LOG"; else echo '(no samples taken)'; fi
     echo '--- caddy service tasks (state and error)'
     if [ "$DEPLOYED" -eq 1 ]; then caddy_task_rows; else echo '(stack was never deployed)'; fi
-    echo '--- logs the mock OTLP server received (its latest [STATS] line)'
+    echo '--- logs the mock OTLP server received (latest [STATS] line)'
     if [ "$DEPLOYED" -eq 1 ]; then
-        docker service logs --tail 4 "$OTLP_SERVICE" 2>&1 | grep '\[STATS\]' | tail -1 | cut -c1-200
-        [ -n "$(mock_logs_count)" ] || echo '(no [STATS] line found)'
+        if [ -n "${MOCK_TASK_AFTER:-}" ]; then
+            otlp_task_logs "$MOCK_TASK_AFTER" 40 | grep -F '[STATS]' | tail -1 | cut -c1-200
+            [ -n "$(mock_logs_count_of_task "$MOCK_TASK_AFTER")" ] \
+                || echo "(no [STATS] line of the mock task ${MOCK_TASK_AFTER} found)"
+        else
+            docker service logs --tail 4 "$OTLP_SERVICE" 2>&1 | grep '\[STATS\]' | tail -1 | cut -c1-200
+            [ -n "$(mock_logs_count)" ] || echo '(no [STATS] line found)'
+        fi
     else
         echo '(stack was never deployed)'
     fi
@@ -569,15 +593,14 @@ main() {
     fi
 
     log "phase 2/3: export outage — endpoint accepts and never answers (MOCK_HANG=1) for ${OUTAGE_DURATION}s"
-    local otlp_task_before
+    local otlp_task_before otlp_task_new
     otlp_task_before="$(docker service ps "$OTLP_SERVICE" --format '{{.ID}}' 2>/dev/null | head -1 || true)"
     docker service update --env-add MOCK_HANG=1 "$OTLP_SERVICE" >/dev/null 2>&1 \
         || fail_run "docker service update --env-add MOCK_HANG=1 failed"
-    wait_otlp_task_new "$otlp_task_before" \
+    otlp_task_new="$(wait_otlp_task_new "$otlp_task_before")" \
         || fail_run 'the mock OTLP server never converged with MOCK_HANG=1'
-    docker service logs --tail 3 "$OTLP_SERVICE" 2>/dev/null | grep -F 'MOCK_HANG=1' >/dev/null \
-        && log 'outage confirmed by the mock log (MOCK_HANG=1)' \
-        || log 'note: no MOCK_HANG startup line in the mock log yet (continuing)'
+    confirm_outage "$otlp_task_new" \
+        || fail_run "the outage was never confirmed: no MOCK_HANG=1 startup line from the mock task ${otlp_task_new}"
 
     start="$SECONDS"
     FAILED_THIS_PHASE=0
@@ -594,9 +617,36 @@ main() {
     otlp_task_before="$(docker service ps "$OTLP_SERVICE" --format '{{.ID}}' 2>/dev/null | head -1 || true)"
     docker service update --env-rm MOCK_HANG "$OTLP_SERVICE" >/dev/null 2>&1 \
         || fail_run 'docker service update --env-rm MOCK_HANG failed'
-    wait_otlp_task_new "$otlp_task_before" \
+    otlp_task_new="$(wait_otlp_task_new "$otlp_task_before")" \
         || fail_run 'the mock OTLP server never converged without MOCK_HANG'
-    sleep "$RECOVERY_WAIT"
+    # the mock's count at the end must come from the task now running, and
+    # only once it has received something: the hanging task counts nothing
+    # (its Export returns before the counting) and the task after the outage
+    # starts from 0 — reading the service's last [STATS] line printed
+    # "Requests: 0 | Logs: 0 | ... | Last: never" in the earlier runs while
+    # the endpoint was taking logs again. Wait up to RECOVERY_WAIT for that
+    # task's count to rise: that the exports resumed is part of what a
+    # NO-LEAK verdict claims.
+    MOCK_TASK_AFTER="$otlp_task_new"
+    MOCK_LOGS_AFTER_OUTAGE=""
+    local recovery_start="$SECONDS"
+    while [ $((SECONDS - recovery_start)) -lt "$RECOVERY_WAIT" ]; do
+        MOCK_LOGS_AFTER_OUTAGE="$(mock_logs_count_of_task "$otlp_task_new")"
+        if [ -n "$MOCK_LOGS_AFTER_OUTAGE" ] && [ "$MOCK_LOGS_AFTER_OUTAGE" -gt 0 ]; then
+            log "the mock task ${otlp_task_new} received ${MOCK_LOGS_AFTER_OUTAGE} logs after the outage (exports resumed)"
+            break
+        fi
+        sleep 5
+    done
+    if [ -z "$MOCK_LOGS_AFTER_OUTAGE" ]; then
+        MOCK_LOGS_AFTER_OUTAGE="$(mock_logs_count_of_task "$otlp_task_new")"
+    fi
+    if [ -z "$MOCK_LOGS_AFTER_OUTAGE" ]; then
+        MOCK_LOGS_AFTER_OUTAGE=unknown
+        err "no [STATS] line of the mock task ${otlp_task_new} could be read"
+    elif [ "$MOCK_LOGS_AFTER_OUTAGE" -eq 0 ]; then
+        err "the mock task ${otlp_task_new} received 0 logs in ${RECOVERY_WAIT}s after the outage (exports did not resume?)"
+    fi
     FAILED_THIS_PHASE=0
     take_sample 'final' "$RECOVERY_WAIT" \
         || fail_run 'the last measurement (after the endpoint returned) could not be taken'
@@ -628,11 +678,11 @@ main() {
     done
     if [ -n "$reasons" ]; then
         rc=1
-        printf 'RESULT: LEAK exit=1 — %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsReceived=%s\n' \
-            "$reasons" "$(numbers_so_far)" "$dead_rows" "$FAILED_THIS_PHASE" "$(mock_logs_count || echo unknown)"
+        printf 'RESULT: LEAK exit=1 — %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
+            "$reasons" "$(numbers_so_far)" "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
     else
-        printf 'RESULT: NO-LEAK exit=0 — caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsReceived=%s\n' \
-            "$(numbers_so_far)" "${final_out}" "$dead_rows" "$FAILED_THIS_PHASE" "$(mock_logs_count || echo unknown)"
+        printf 'RESULT: NO-LEAK exit=0 — caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
+            "$(numbers_so_far)" "${final_out}" "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
     fi
     exit "$rc"
 }
@@ -650,9 +700,9 @@ wait_for_otlp_running() {
     return 1
 }
 
-# wait_otlp_task_new <old-task-id> — the service's newest task is a new one
-# and it is Running (a `docker service update` restarts the task; about 15 s
-# until it has converged).
+# wait_otlp_task_new <old-task-id> — prints the new task's id once the
+# service's newest task is a new one and it is Running (a `docker service
+# update` restarts the task; about 15 s until it has converged).
 wait_otlp_task_new() {
     local old="$1" deadline=$((SECONDS + OTLP_CONVERGE_TIMEOUT)) row top cur
     while [ "$SECONDS" -lt "$deadline" ]; do
@@ -660,10 +710,33 @@ wait_otlp_task_new() {
         top="${row%% *}"
         cur="${row#* }"
         if [ -n "$top" ] && [ "$top" != "$old" ] && [ "${cur#Running}" != "$cur" ]; then
+            printf '%s\n' "$top"
             return 0
         fi
         sleep 3
     done
+    return 1
+}
+
+# confirm_outage <task-id> — the running mock task itself must say it hangs:
+# its own startup line in the service log. The service log mixes every task
+# of the service, so grepping its last lines for MOCK_HANG=1 finds nothing
+# while the outage is in fact in effect ("note: no MOCK_HANG startup line in
+# the mock log yet (continuing)" in all four of the earlier runs) — and a
+# test that measures memory without knowing the endpoint hangs proves
+# nothing. Retry for a few seconds (the line is printed at startup); without
+# it the run ends with exit 2.
+confirm_outage() {
+    local task="$1" deadline=$((SECONDS + 30)) line
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        line="$(otlp_task_logs "$task" 50 | grep -F 'MOCK_HANG=1' | tail -1 || true)"
+        if [ -n "$line" ]; then
+            log "outage confirmed by the mock log of task ${task}: ${line##*| }"
+            return 0
+        fi
+        sleep 3
+    done
+    err "no MOCK_HANG=1 startup line in the log of the mock task ${task} within 30s"
     return 1
 }
 
