@@ -993,6 +993,17 @@ func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	span.SetStatus(codes.Error, "max retries exceeded")
 	span.SetAttributes(attribute.Int("attempts", ow.config.MaxRetries+1))
 	ow.errorf("failed to send batch after %d attempts: %v", ow.config.MaxRetries+1, lastErr)
+
+	// Hold the records for the next tick instead of dropping them: they
+	// are in the WAL, but nothing re-reads it before a restart, so
+	// releasing them here would lose records the endpoint never saw and
+	// nobody counted as dropped. Re-queuing exactly what this send took
+	// cannot push the retention bound over: while these bytes were
+	// inflight, the bound admitted no new records for them.
+	ow.mu.Lock()
+	ow.batch = append(batch, ow.batch...)
+	ow.batchBytes += batchBytes
+	ow.mu.Unlock()
 }
 
 // sendBatch sends the current batch over the network
