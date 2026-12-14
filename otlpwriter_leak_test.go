@@ -1,0 +1,419 @@
+package otlplogs
+
+// Regression tests for the reported memory leak (task: OTLP log writer leaks
+// memory on a Docker swarm). They drive the real path Caddy uses (Provision,
+// OpenWriter, Write, Close) against an in-process OTLP endpoint that can fail
+// at once, answer, or accept connections and never answer.
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// maxExportRequestBytes is the largest request a collector accepts by default.
+const maxExportRequestBytes = 4 * 1024 * 1024
+
+// liveHeapMiB reports the live heap after forcing a GC.
+func liveHeapMiB() float64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return float64(ms.HeapAlloc) / (1024 * 1024)
+}
+
+func fdCount() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	return len(entries)
+}
+
+// leakEntrySeq makes every entry's request_id unique across all tests.
+var leakEntrySeq atomic.Int64
+
+var leakEntryPad = strings.Repeat("x", 900)
+
+// leakEntry returns a Caddy-shaped JSON access-log entry of about 1.3 KB with a
+// unique request_id, like the entries the writer receives under load.
+func leakEntry() (string, []byte) {
+	n := int(leakEntrySeq.Add(1))
+	id := fmt.Sprintf("req-%07d", n)
+	entry := fmt.Sprintf(`{"level":"info","ts":1700000000.123456,"logger":"http.log.access.log0","msg":"handled request","request_id":"%s","request":{"remote_ip":"10.0.8.21","remote_port":"41234","proto":"HTTP/1.1","method":"GET","host":"www.example.com","uri":"/api/v1/items?limit=50&offset=1200&pad=%s","headers":{"User-Agent":["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"],"Accept":["*/*"],"X-Request-Id":["8f3a1c2e-4b5d-4e6f-9a0b-1c2d3e4f5a6b"]}},"user_id":"","duration":0.004213,"size":18432,"status":200}`, id, leakEntryPad)
+	return id, []byte(entry)
+}
+
+// Endpoint modes for leakOTLPHandler.
+const (
+	endpointAnswers int32 = iota
+	endpointFails         // fails at once (Unavailable): deterministic failure
+	endpointHangs         // accepts the connection and never answers, like an outage on a swarm
+)
+
+type leakOTLPHandler struct {
+	collectorlogspb.UnimplementedLogsServiceServer
+	mode  atomic.Int32
+	calls atomic.Int64
+
+	mu     sync.Mutex
+	maxReq int
+	total  int
+	ids    map[string]int
+	dupes  int
+}
+
+func newLeakHandler(mode int32) *leakOTLPHandler {
+	h := &leakOTLPHandler{ids: make(map[string]int)}
+	h.mode.Store(mode)
+	return h
+}
+
+func (h *leakOTLPHandler) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	h.calls.Add(1)
+	switch h.mode.Load() {
+	case endpointFails:
+		return nil, status.Error(codes.Unavailable, "endpoint down")
+	case endpointHangs:
+		<-ctx.Done()
+		return nil, status.Error(codes.Canceled, "endpoint never answered")
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n := proto.Size(req); n > h.maxReq {
+		h.maxReq = n
+	}
+	for _, rl := range req.ResourceLogs {
+		for _, sl := range rl.ScopeLogs {
+			for _, r := range sl.LogRecords {
+				h.total++
+				for _, kv := range r.Attributes {
+					if kv.GetKey() == "request_id" && kv.GetValue() != nil {
+						if sv, ok := kv.GetValue().Value.(*commonpb.AnyValue_StringValue); ok {
+							h.ids[sv.StringValue]++
+							if h.ids[sv.StringValue] > 1 {
+								h.dupes++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return &collectorlogspb.ExportLogsServiceResponse{}, nil
+}
+
+func (h *leakOTLPHandler) stats() (total, unique, dupes, maxReq int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.total, len(h.ids), h.dupes, h.maxReq
+}
+
+// createLeakServer starts the handler on 127.0.0.1 with a receive limit far
+// above maxExportRequestBytes, so the handler measures even an oversized
+// request instead of the transport rejecting it before the handler runs (a
+// collector's default 4 MiB limit rejects it; the assertion is on the request
+// size itself).
+func createLeakServer(t *testing.T, h *leakOTLPHandler) (*grpc.Server, string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.MaxRecvMsgSize(64<<20), grpc.MaxSendMsgSize(64<<20))
+	collectorlogspb.RegisterLogsServiceServer(server, h)
+	go func() {
+		if err := server.Serve(listener); err != nil {
+			t.Logf("Server error: %v", err)
+		}
+	}()
+	t.Cleanup(server.Stop)
+	return server, listener.Addr().String()
+}
+
+// leakTestWriter builds a writer with the options of test-deployment/Caddyfile.
+func leakTestWriter(t *testing.T, addr, walPath string, mutate func(*OTLPWriter)) *OTLPWriter {
+	t.Helper()
+	w := &OTLPWriter{
+		Endpoint:     addr,
+		Protocol:     "grpc",
+		Insecure:     true,
+		ServiceName:  "leak-test",
+		BatchSize:    50,
+		BatchTimeout: caddy.Duration(2 * time.Second),
+		MaxBatchSize: 10000,
+		MaxWALSize:   100 << 20,
+		MaxRetries:   3,
+		RetryDelay:   caddy.Duration(time.Second),
+		Timeout:      caddy.Duration(10 * time.Second),
+		WALPath:      walPath,
+	}
+	if mutate != nil {
+		mutate(w)
+	}
+	require.NoError(t, w.Provision(caddy.Context{}))
+	return w
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(msg)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// writeFrom spawns 4 goroutines that write unique entries until written reaches target.
+func writeFrom(wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, perWriteSleep time.Duration) (stop func(), wait func()) {
+	var wg sync.WaitGroup
+	stopCh := make(chan struct{})
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				n := written.Add(1)
+				if n > target {
+					return
+				}
+				_, b := leakEntry()
+				if _, err := wr.Write(b); err != nil {
+					return
+				}
+				if perWriteSleep > 0 {
+					time.Sleep(perWriteSleep)
+				}
+			}
+		}()
+	}
+	return func() { close(stopCh) }, func() { wg.Wait() }
+}
+
+// readDroppedTotal reads otlp_logs_dropped_total from a manual reader.
+func readDroppedTotal(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect metrics: %v", err)
+	}
+	var sum int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "otlp_logs_dropped_total" {
+				continue
+			}
+			if data, ok := m.Data.(metricdata.Sum[int64]); ok {
+				for _, dp := range data.DataPoints {
+					sum += dp.Value
+				}
+			}
+		}
+	}
+	return sum
+}
+
+// TestOTLPWriter_MemoryBoundedDuringOutage reproduces the report: with the
+// endpoint unavailable, memory grows with the log rate because the records
+// waiting for an export are bounded by count only, never by the heap bytes
+// they retain. After the fix the live heap must be flat once the bound is
+// reached, whatever the size of the entries.
+func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
+	h := newLeakHandler(endpointFails)
+	server, addr := createMockOTLPServer(t, h)
+	t.Cleanup(server.Stop)
+
+	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), nil)
+	wr, err := w.OpenWriter()
+	require.NoError(t, err)
+
+	const target = 12000
+	var written atomic.Int64
+	stop, wait := writeFrom(wr, target, &written, time.Millisecond)
+
+	waitFor(t, 60*time.Second, func() bool { return written.Load() >= 6000 },
+		"writes did not reach 6000 in time")
+	heapEarly := liveHeapMiB()
+	waitFor(t, 120*time.Second, func() bool { return written.Load() >= target },
+		"writes did not reach 12000 in time")
+	heapLate := liveHeapMiB()
+	stop()
+	wait()
+	require.NoError(t, wr.Close())
+
+	t.Logf("memory during outage: written=%d heapEarly=%.1f MiB heapLate=%.1f MiB",
+		written.Load(), heapEarly, heapLate)
+	if heapLate > 48 {
+		t.Errorf("live heap %.1f MiB with the endpoint down and the retention bound reached; want at most 48 MiB", heapLate)
+	}
+	if heapLate > heapEarly+8 {
+		t.Errorf("live heap grew from %.1f MiB to %.1f MiB after the retention bound was reached; want flat", heapEarly, heapLate)
+	}
+}
+
+// TestOTLPWriter_RequestSizeBoundedAndExactlyOnce pins two promises of the
+// fixed writer: no single export request exceeds the 4 MiB a collector accepts
+// by default, and once the endpoint is back every record that was taken is
+// exported exactly once, with dropped = written - exported.
+func TestOTLPWriter_RequestSizeBoundedAndExactlyOnce(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prev)
+		_ = reader.Shutdown(context.Background())
+	})
+
+	h := newLeakHandler(endpointFails)
+	_, addr := createLeakServer(t, h)
+
+	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), func(w *OTLPWriter) {
+		w.BatchSize = 1000000 // the count trigger never fires; the ticker drives the sends
+		w.BatchTimeout = caddy.Duration(3 * time.Second)
+	})
+	wr, err := w.OpenWriter()
+	require.NoError(t, err)
+
+	const total = 12000
+	var written atomic.Int64
+	stop, wait := writeFrom(wr, total, &written, time.Millisecond)
+
+	// Bring the endpoint back once the first export attempt has failed, so no
+	// retry cycle runs out and discards the batch it was sending.
+	waitFor(t, 30*time.Second, func() bool { return h.calls.Load() >= 1 && written.Load() >= total },
+		"no export attempt was made before the writes finished")
+	h.mode.Store(endpointAnswers)
+	stop()
+	wait()
+
+	waitFor(t, 90*time.Second, func() bool {
+		exported, unique, _, _ := h.stats()
+		taken := int64(total) - readDroppedTotal(t, reader)
+		return int64(exported) == taken && int64(unique) == taken
+	}, "records taken were not all exported exactly once")
+
+	exported, unique, dupes, maxReq := h.stats()
+	dropped := readDroppedTotal(t, reader)
+	t.Logf("exported=%d unique=%d dupes=%d dropped=%d maxReqBytes=%d", exported, unique, dupes, dropped, maxReq)
+	require.Equal(t, total-dropped, exported, "exported must equal written minus dropped")
+	require.Equal(t, exported, unique, "every exported record must be distinct")
+	require.Zero(t, dupes, "no record may be exported twice")
+	if maxReq > maxExportRequestBytes {
+		t.Errorf("largest export request was %d bytes; want at most %d", maxReq, maxExportRequestBytes)
+	}
+	require.NoError(t, wr.Close())
+}
+
+// TestOTLPWriter_CloseBoundedWhenEndpointNeverAnswers: a swarm task is killed
+// about 10s after its stop signal, and Caddy waits for Close when a config is
+// unloaded. Close must not wait out the final flush's whole retry cycle
+// against an endpoint that accepts connections and never answers.
+func TestOTLPWriter_CloseBoundedWhenEndpointNeverAnswers(t *testing.T) {
+	h := newLeakHandler(endpointHangs)
+	server, addr := createMockOTLPServer(t, h)
+	t.Cleanup(server.Stop)
+
+	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), func(w *OTLPWriter) {
+		w.Timeout = caddy.Duration(2 * time.Second)
+	})
+	g0 := runtime.NumGoroutine()
+	wr, err := w.OpenWriter()
+	require.NoError(t, err)
+	for i := 0; i < 100; i++ {
+		_, b := leakEntry()
+		_, err := wr.Write(b)
+		require.NoError(t, err)
+	}
+
+	start := time.Now()
+	require.NoError(t, wr.Close())
+	elapsed := time.Since(start)
+	t.Logf("Close with the endpoint hanging took %v", elapsed)
+	if elapsed > 8*time.Second {
+		t.Errorf("Close took %v with the endpoint accepting connections and never answering; want well under 10s", elapsed)
+	}
+
+	// No goroutine of the writer outlives Close.
+	waitFor(t, 5*time.Second, func() bool { return runtime.NumGoroutine() <= g0+3 },
+		"goroutines did not settle after Close")
+	if n := runtime.NumGoroutine(); n > g0+3 {
+		t.Errorf("%d goroutines after Close (baseline %d): the writer leaked goroutines", n, g0)
+	}
+}
+
+// TestOTLPWriter_OpenCloseCyclesStayFlat is a pin (it holds at the base): a
+// config reload closes and reopens the writer, so cycles of OpenWriter, Write
+// and Close must not accumulate goroutines, file descriptors or heap. (Driving
+// it through caddy.Run/caddy.Stop was tried and dropped: caddy v2.8.4's
+// logging provisioning loads a nil writer module through CustomLog.WriterRaw
+// when the config comes from a library caller, which panics before this
+// module is reached.)
+func TestOTLPWriter_OpenCloseCyclesStayFlat(t *testing.T) {
+	h := newLeakHandler(endpointAnswers)
+	_, addr := createLeakServer(t, h)
+
+	walPath := filepath.Join(t.TempDir(), "reload-wal")
+
+	sample := func(tag string) (int, int, float64) {
+		g, f := runtime.NumGoroutine(), fdCount()
+		heap := liveHeapMiB()
+		t.Logf("reload %s: goroutines=%d fds=%d heapMiB=%.1f", tag, g, f, heap)
+		return g, f, heap
+	}
+
+	g1, f1, h1 := sample("before")
+	for cycle := 1; cycle <= 30; cycle++ {
+		w := leakTestWriter(t, addr, walPath, func(w *OTLPWriter) {
+			w.BatchSize = 10
+			w.BatchTimeout = caddy.Duration(50 * time.Millisecond)
+			w.MaxRetries = 1
+			w.RetryDelay = caddy.Duration(10 * time.Millisecond)
+			w.Timeout = caddy.Duration(1 * time.Second)
+		})
+		wr, err := w.OpenWriter()
+		require.NoError(t, err)
+		for i := 0; i < 100; i++ {
+			_, b := leakEntry()
+			_, err := wr.Write(b)
+			require.NoError(t, err)
+		}
+		require.NoError(t, wr.Close())
+	}
+	g2, f2, h2 := sample("after")
+	if g2 > g1+3 {
+		t.Errorf("goroutines grew over 30 open/write/close cycles: %d -> %d", g1, g2)
+	}
+	if f2 > f1+2 {
+		t.Errorf("file descriptors grew over 30 open/write/close cycles: %d -> %d", f1, f2)
+	}
+	if h2 > h1+8 {
+		t.Errorf("live heap grew over 30 open/write/close cycles: %.1f -> %.1f MiB", h1, h2)
+	}
+}
