@@ -33,8 +33,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// maxExportRequestBytes is the largest request a collector accepts by default.
-const maxExportRequestBytes = 4 * 1024 * 1024
+// testMaxExportRequestBytes is the largest request a collector accepts
+// by default (mirrors the writer-internal testMaxExportRequestBytes).
+const testMaxExportRequestBytes = 4 * 1024 * 1024
 
 // liveHeapMiB reports the live heap after forcing a GC.
 func liveHeapMiB() float64 {
@@ -134,7 +135,7 @@ func (h *leakOTLPHandler) stats() (total, unique, dupes, maxReq int) {
 }
 
 // createLeakServer starts the handler on 127.0.0.1 with a receive limit far
-// above maxExportRequestBytes, so the handler measures even an oversized
+// above testMaxExportRequestBytes, so the handler measures even an oversized
 // request instead of the transport rejecting it before the handler runs (a
 // collector's default 4 MiB limit rejects it; the assertion is on the request
 // size itself).
@@ -333,11 +334,11 @@ func TestOTLPWriter_RequestSizeBoundedAndExactlyOnce(t *testing.T) {
 	exported, unique, dupes, maxReq := h.stats()
 	dropped := readDroppedTotal(t, reader)
 	t.Logf("exported=%d unique=%d dupes=%d dropped=%d maxReqBytes=%d", exported, unique, dupes, dropped, maxReq)
-	require.Equal(t, total-dropped, exported, "exported must equal written minus dropped")
-	require.Equal(t, exported, unique, "every exported record must be distinct")
+	require.EqualValues(t, total-dropped, exported, "exported must equal written minus dropped")
+	require.EqualValues(t, exported, unique, "every exported record must be distinct")
 	require.Zero(t, dupes, "no record may be exported twice")
-	if maxReq > maxExportRequestBytes {
-		t.Errorf("largest export request was %d bytes; want at most %d", maxReq, maxExportRequestBytes)
+	if maxReq > testMaxExportRequestBytes {
+		t.Errorf("largest export request was %d bytes; want at most %d", maxReq, testMaxExportRequestBytes)
 	}
 	require.NoError(t, wr.Close())
 }
