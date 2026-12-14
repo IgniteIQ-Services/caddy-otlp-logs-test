@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"google.golang.org/protobuf/proto"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -44,6 +45,56 @@ func init() {
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
+}
+
+// maxRetainedBytes caps the heap bytes retained for log records that have
+// been accepted but not yet exported: the batch being filled, the batch in
+// flight, and records taken from the WAL for replay. While an export outage
+// lasts, records are written to the WAL before they are offered to the
+// batch, so whatever this bound excludes still lives on disk; a record
+// beyond the bound is dropped from memory and counted in
+// otlp_logs_dropped_total with the reason max_retained_bytes_exceeded. This
+// is what keeps a writer through an outage at a flat footprint instead of
+// growing until the container limit kills it (the reported leak). It is an
+// internal constant on purpose: nothing process-wide is configurable here.
+const maxRetainedBytes = 32 << 20 // 32 MiB
+
+// maxExportRequestBytes caps a single Export request. A gRPC server rejects
+// messages above 4 MiB by default, so one giant batch became a guaranteed
+// ResourceExhausted at the collector however often it was retried.
+const maxExportRequestBytes = 4 << 20 // 4 MiB
+
+// dropWarnInterval rate-limits the drop warning: at the base every single
+// drop wrote its own warning line, which at swarm log rates flooded stderr
+// and allocated memory on its own.
+const dropWarnInterval = 10 * time.Second
+
+// recordHeapBytes estimates the heap bytes a LogRecord retains while it
+// waits for its export. It deliberately over-estimates — every string pays
+// its bytes several times over (headers, allocator size classes, the map it
+// was parsed from), each attribute its key and wrappers — so that the cap
+// above bounds the live heap measured on a run, not the WAL line size.
+func recordHeapBytes(r *logspb.LogRecord) int {
+	total := 512 // the record itself
+	if r == nil {
+		return total
+	}
+	total += 4 * (len(r.TraceId) + len(r.SpanId) + len(r.SeverityText) + len(r.EventName))
+	if r.Body != nil {
+		total += 256 // AnyValue wrapper
+		if sv, ok := r.Body.Value.(*commonpb.AnyValue_StringValue); ok {
+			total += 4*len(sv.StringValue) + 64
+		}
+	}
+	for _, kv := range r.Attributes {
+		total += 384 + 4*len(kv.Key) // KeyValue + AnyValue wrappers
+		if kv.Value != nil {
+			if sv, ok := kv.Value.Value.(*commonpb.AnyValue_StringValue); ok {
+				total += 4*len(sv.StringValue) + 64
+			}
+		}
+	}
+	return total
 }
 
 // OTLPWriter is an OTLP writer with WAL support for reliability
@@ -86,10 +137,10 @@ type OTLPWriter struct {
 
 // otlpWriter handles the actual log writing with WAL
 type otlpWriter struct {
-	config       OTLPWriter
-	resource     *resourcepb.Resource
-	grpcConn     *grpc.ClientConn
-	grpcClient   collectorlogspb.LogsServiceClient
+	config     OTLPWriter
+	resource   *resourcepb.Resource
+	grpcConn   *grpc.ClientConn
+	grpcClient collectorlogspb.LogsServiceClient
 
 	// WAL
 	walFile   *os.File
@@ -98,22 +149,30 @@ type otlpWriter struct {
 	walBroken bool // Track if WAL is in broken state
 
 	// Batching
-	mu      sync.Mutex
-	batch   []*logspb.LogRecord
-	batchCh chan struct{}
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	closed  bool
+	mu            sync.Mutex
+	batch         []*logspb.LogRecord
+	batchBytes    int // estimated heap bytes retained by batch
+	inflightBytes int // estimated heap bytes retained by batches being sent
+	batchCh       chan struct{}
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	closed        bool
+
+	// Rate-limited drop warning state
+	dropMu       sync.Mutex
+	dropCount    int64
+	lastDropWarn time.Time
 
 	// Telemetry
-	tracer         trace.Tracer
-	meter          metric.Meter
-	logsExported   metric.Int64Counter
-	exportFailures metric.Int64Counter
-	exportDuration metric.Float64Histogram
-	batchSize      metric.Float64Histogram
-	droppedLogs    metric.Int64Counter
-	retryAttempts  metric.Int64Counter
+	tracer           trace.Tracer
+	meter            metric.Meter
+	logsExported     metric.Int64Counter
+	exportFailures   metric.Int64Counter
+	exportDuration   metric.Float64Histogram
+	batchSize        metric.Float64Histogram
+	droppedLogs      metric.Int64Counter
+	walReplaySkipped metric.Int64Counter
+	retryAttempts    metric.Int64Counter
 }
 
 // Interface guards
@@ -687,35 +746,79 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 	return nil
 }
 
-// addToBatch adds a record to the current batch
+// addToBatch adds a record to the current batch, dropping per policy when
+// the retention bounds are hit (the Write path: the record is already in the
+// WAL, so what is dropped from memory is recoverable from there).
 func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
+	ow.addRecord(record, false)
+}
+
+// addRecord offers a record to the batch and reports whether the record was
+// accepted. A record is always taken when nothing else is held, whatever its
+// size — a bound that rejected the very first record could never drain.
+// Beyond that, the count bound (max_batch_size) keeps its meaning and the
+// byte bound (maxRetainedBytes) caps the heap the waiting records retain:
+// with wait=false (the Write path) the record is dropped and counted; with
+// wait=true (the WAL replay path) nothing is dropped, the caller is told the
+// batch is full and retries with backpressure instead.
+func (ow *otlpWriter) addRecord(record *logspb.LogRecord, wait bool) bool {
+	size := recordHeapBytes(record)
+
 	ow.mu.Lock()
-	defer ow.mu.Unlock()
-
 	if ow.closed {
-		return
+		ow.mu.Unlock()
+		return true
 	}
-
-	// Prevent unbounded batch growth during network outages
-	if len(ow.batch) >= ow.config.MaxBatchSize {
-		ow.warnf("Batch size limit (%d) reached, dropping log to prevent memory exhaustion", ow.config.MaxBatchSize)
-		if ow.droppedLogs != nil {
-			ctx := context.Background()
-			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
-				attribute.String("reason", "max_batch_size_exceeded"),
-			))
+	held := len(ow.batch) > 0 || ow.inflightBytes > 0
+	if held {
+		if len(ow.batch) >= ow.config.MaxBatchSize {
+			ow.mu.Unlock()
+			if wait {
+				return false
+			}
+			ow.noteDrop("max_batch_size_exceeded")
+			return true
 		}
-		return
+		if ow.batchBytes+ow.inflightBytes+size > maxRetainedBytes {
+			ow.mu.Unlock()
+			if wait {
+				return false
+			}
+			ow.noteDrop("max_retained_bytes_exceeded")
+			return true
+		}
 	}
 
 	ow.batch = append(ow.batch, record)
+	ow.batchBytes += size
+	full := len(ow.batch) >= ow.config.BatchSize
+	ow.mu.Unlock()
 
 	// Trigger batch send if size threshold reached
-	if len(ow.batch) >= ow.config.BatchSize {
+	if full {
 		select {
 		case ow.batchCh <- struct{}{}:
 		default:
 		}
+	}
+	return true
+}
+
+// noteDrop counts a dropped record in otlp_logs_dropped_total and warns at
+// most once per dropWarnInterval: a leak-sized drop rate must not turn the
+// warning itself into a second leak.
+func (ow *otlpWriter) noteDrop(reason string) {
+	if ow.droppedLogs != nil {
+		ow.droppedLogs.Add(context.Background(), 1,
+			metric.WithAttributes(attribute.String("reason", reason)))
+	}
+	ow.dropMu.Lock()
+	defer ow.dropMu.Unlock()
+	ow.dropCount++
+	if time.Since(ow.lastDropWarn) >= dropWarnInterval {
+		ow.lastDropWarn = time.Now()
+		ow.warnf("dropped %d log records so far (last reason: %s); memory retained for waiting records is capped at %d bytes",
+			ow.dropCount, reason, maxRetainedBytes)
 	}
 }
 
@@ -729,18 +832,20 @@ func (ow *otlpWriter) processBatches() {
 	for {
 		select {
 		case <-ow.batchCh:
-			ow.sendBatchWithRetry()
+			ow.sendBatchWithRetry(context.Background())
 		case <-ticker.C:
-			ow.sendBatchWithRetry()
+			ow.sendBatchWithRetry(context.Background())
 		case <-ow.stopCh:
-			ow.sendBatchWithRetry() // Final flush
+			ow.sendBatchWithRetry(context.Background()) // Final flush
 			return
 		}
 	}
 }
 
-// sendBatchWithRetry sends a batch with retry logic
-func (ow *otlpWriter) sendBatchWithRetry() {
+// sendBatchWithRetry sends a batch with retry logic. The context bounds the
+// whole send: retry delays wait on it too, and when it is done (the final
+// flush deadline) the batch is abandoned where it stands - it is in the WAL.
+func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	ow.mu.Lock()
 	if len(ow.batch) == 0 {
 		ow.mu.Unlock()
@@ -748,10 +853,20 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 	}
 
 	batch := ow.batch
+	batchBytes := ow.batchBytes
 	ow.batch = nil
+	ow.batchBytes = 0
+	ow.inflightBytes += batchBytes
 	ow.mu.Unlock()
 
-	ctx := context.Background()
+	// The records of this batch stay held until the send finishes (or gives
+	// up); only then may the retention bound admit new records for them.
+	defer func() {
+		ow.mu.Lock()
+		ow.inflightBytes -= batchBytes
+		ow.mu.Unlock()
+	}()
+
 	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatchWithRetry",
 		trace.WithAttributes(
 			attribute.Int("batch.size", len(batch)),
@@ -779,7 +894,13 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 				attribute.Int("attempt", attempt),
 				attribute.String("delay", delay.String()),
 			))
-			time.Sleep(delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				ow.warnf("batch send abandoned, %d records left to the WAL: %v", len(batch), ctx.Err())
+				span.SetStatus(codes.Error, ctx.Err().Error())
+				return
+			}
 		}
 
 		err := ow.sendBatch(ctx, batch)
@@ -872,50 +993,71 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(ow.config.Timeout))
 	defer cancel()
 
-	req := &collectorlogspb.ExportLogsServiceRequest{
-		ResourceLogs: []*logspb.ResourceLogs{
-			{
-				Resource: ow.resource,
-				ScopeLogs: []*logspb.ScopeLogs{
-					{
-						Scope: &commonpb.InstrumentationScope{
-							Name:    "caddy",
-							Version: "2.0.0",
+	// Send in chunks no larger than maxExportRequestBytes: a gRPC server
+	// rejects messages above 4 MiB by default, so one giant request was a
+	// guaranteed failure however often it was retried. At least one record
+	// goes into every chunk, so a chunk only ever exceeds the budget when a
+	// single record does.
+	chunkBudget := maxExportRequestBytes - 64*1024 // framing headroom
+	sent := 0
+	for sent < len(batch) {
+		end, size := sent, 0
+		for end < len(batch) {
+			recordSize := proto.Size(batch[end])
+			if end > sent && size+recordSize > chunkBudget {
+				break
+			}
+			size += recordSize
+			end++
+		}
+
+		req := &collectorlogspb.ExportLogsServiceRequest{
+			ResourceLogs: []*logspb.ResourceLogs{
+				{
+					Resource: ow.resource,
+					ScopeLogs: []*logspb.ScopeLogs{
+						{
+							Scope: &commonpb.InstrumentationScope{
+								Name:    "caddy",
+								Version: "2.0.0",
+							},
+							LogRecords: batch[sent:end],
 						},
-						LogRecords: batch,
 					},
 				},
 			},
-		},
-	}
+		}
 
-	startTime := time.Now()
-	_, err := ow.grpcClient.Export(ctx, req)
-	duration := time.Since(startTime).Seconds()
+		startTime := time.Now()
+		_, err := ow.grpcClient.Export(ctx, req)
+		duration := time.Since(startTime).Seconds()
 
-	// Record export duration
-	if ow.exportDuration != nil {
-		ow.exportDuration.Record(ctx, duration,
-			metric.WithAttributes(
-				attribute.String("protocol", ow.config.Protocol),
-				attribute.Bool("success", err == nil),
-			),
-		)
-	}
+		// Record export duration
+		if ow.exportDuration != nil {
+			ow.exportDuration.Record(ctx, duration,
+				metric.WithAttributes(
+					attribute.String("protocol", ow.config.Protocol),
+					attribute.Bool("success", err == nil),
+				),
+			)
+		}
 
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return err
-	}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return err
+		}
 
-	// Record successful export
-	if ow.logsExported != nil {
-		ow.logsExported.Add(ctx, int64(len(batch)),
-			metric.WithAttributes(
-				attribute.String("protocol", ow.config.Protocol),
-			),
-		)
+		// Record successful export
+		if ow.logsExported != nil {
+			ow.logsExported.Add(ctx, int64(end-sent),
+				metric.WithAttributes(
+					attribute.String("protocol", ow.config.Protocol),
+				),
+			)
+		}
+
+		sent = end
 	}
 
 	span.SetStatus(codes.Ok, "export successful")
