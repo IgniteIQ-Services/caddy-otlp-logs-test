@@ -414,7 +414,7 @@ main() {
     (cd "$REPO_ROOT" && tar -cf - --exclude='./.git' .) | (cd "${RUNROOT}/tree" && tar -xf -)
 
     log "building ${CADDY_IMAGE} (log: ${WORK}/caddy-build.log)"
-    if ! docker build -t "$CADDY_IMAGE" -f test-deployment/Dockerfile "${RUNROOT}/tree" \
+    if ! docker build -t "$CADDY_IMAGE" -f "${RUNROOT}/tree/test-deployment/Dockerfile" "${RUNROOT}/tree" \
         > "${WORK}/caddy-build.log" 2>&1; then
         tail -20 "${WORK}/caddy-build.log" >&2 || true
         fail_run "building ${CADDY_IMAGE} failed"

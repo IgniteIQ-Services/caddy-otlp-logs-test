@@ -154,6 +154,56 @@ func TestSwarmLeakScriptInvariants(t *testing.T) {
 	require.Contains(t, script, "trap cleanup EXIT", "the script must clean up on every exit path")
 }
 
+// TestSwarmLeakScriptDockerBuildPathsAreAbsolute: the script builds its
+// images from its own copy of the checkout under a mktemp run root, and its
+// usage says to start it from test-deployment/; a build path relative to
+// the working directory then fails outright (`ERROR: failed to build:
+// resolve : lstat test-deployment: no such file or directory`, exit 2, no
+// stack left behind), so every `docker build -f` must name an absolute path.
+func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(swarmLeakTestDir, "leak-test.sh"))
+	require.NoError(t, err)
+
+	// join backslash-continued commands into logical lines first
+	var logical []string
+	var buf string
+	for _, line := range strings.Split(string(data), "\n") {
+		if buf == "" {
+			buf = line
+		} else {
+			buf += " " + strings.TrimSuffix(line, "\\")
+		}
+		if strings.HasSuffix(line, "\\") {
+			continue
+		}
+		logical = append(logical, buf)
+		buf = ""
+	}
+	if buf != "" {
+		logical = append(logical, buf)
+	}
+
+	builds := 0
+	for _, cmd := range logical {
+		if !strings.Contains(cmd, "docker build") {
+			continue
+		}
+		builds++
+		fields := strings.Fields(cmd)
+		for i, f := range fields {
+			if f != "-f" || i+1 >= len(fields) {
+				continue
+			}
+			arg := strings.Trim(fields[i+1], `"`)
+			require.True(t, strings.HasPrefix(arg, "${RUNROOT}") || strings.HasPrefix(arg, "/"),
+				"docker build -f %s is relative to the working directory: the build fails when the script runs from %s/ as its usage says", arg, swarmLeakTestDir)
+		}
+	}
+	require.Greater(t, builds, 0, "the script no longer builds its images")
+	require.Contains(t, string(data), `-f "${RUNROOT}/tree/test-deployment/Dockerfile"`,
+		"the caddy image must be built from the checkout copy's Dockerfile, by its absolute path")
+}
+
 // TestSwarmLeakScriptSelftest: `bash -n` and `./leak-test.sh selftest` (the
 // selftest needs no Docker; it checks the parser against recorded
 // `docker stats` lines and both sides of the verdict).
