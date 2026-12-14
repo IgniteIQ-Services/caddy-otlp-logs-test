@@ -21,8 +21,10 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	noopmetric "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	nooptrace "go.opentelemetry.io/otel/trace/noop"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"google.golang.org/grpc"
@@ -154,6 +156,15 @@ func createLeakServer(t *testing.T, h *leakOTLPHandler) (*grpc.Server, string) {
 // leakTestWriter builds a writer with the options of test-deployment/Caddyfile.
 func leakTestWriter(t *testing.T, addr, walPath string, mutate func(*OTLPWriter)) *OTLPWriter {
 	t.Helper()
+	// The base telemetry tests leave otel.SetTracerProvider(nil) (and the
+	// meter twin) behind in the process, which makes any later otel.Tracer /
+	// otel.Meter call panic; keep usable globals for the writers below.
+	if otel.GetTracerProvider() == nil {
+		otel.SetTracerProvider(nooptrace.NewTracerProvider())
+	}
+	if otel.GetMeterProvider() == nil {
+		otel.SetMeterProvider(noopmetric.NewMeterProvider())
+	}
 	w := &OTLPWriter{
 		Endpoint:     addr,
 		Protocol:     "grpc",
