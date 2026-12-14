@@ -97,13 +97,19 @@ type otlpWriter struct {
 	walPath   string
 	walBroken bool // Track if WAL is in broken state
 
+	// Replay state: while a replay is reading the WAL, truncation is deferred
+	// so records the replay has not read yet are not lost.
+	walReplaying       bool
+	walTruncatePending bool
+
 	// Batching
-	mu      sync.Mutex
-	batch   []*logspb.LogRecord
-	batchCh chan struct{}
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	closed  bool
+	mu         sync.Mutex
+	batch      []*logspb.LogRecord
+	batchBytes int // encoded size of the records currently in batch
+	batchCh    chan struct{}
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	closed     bool
 
 	// Telemetry
 	tracer         trace.Tracer
@@ -619,31 +625,34 @@ func (ow *otlpWriter) Write(p []byte) (int, error) {
 	}
 	span.SetAttributes(attribute.Bool("log.has_trace_context", hasTraceContext))
 
-	// Write to WAL first
-	if err := ow.writeToWAL(record); err != nil {
+	// Write to WAL first; the encoded length doubles as the estimate of the
+	// record's in-memory size.
+	walLen, err := ow.writeToWAL(record)
+	if err != nil {
 		span.RecordError(err)
 		ow.warnf("Failed to write to WAL: %v", err)
 	}
 
 	// Add to batch
-	ow.addToBatch(record)
+	ow.addToBatch(record, walLen)
 
 	span.SetStatus(codes.Ok, "log added to batch")
 	return len(p), nil
 }
 
-// writeToWAL writes a log record to the WAL
-func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
+// writeToWAL writes a log record to the WAL and returns the encoded length
+// of the written line.
+func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) (int, error) {
 	ow.walMu.Lock()
 	defer ow.walMu.Unlock()
 
 	// Check if WAL is in broken state
 	if ow.walBroken {
-		return fmt.Errorf("WAL is in broken state")
+		return 0, fmt.Errorf("WAL is in broken state")
 	}
 
 	if ow.walFile == nil {
-		return fmt.Errorf("WAL not initialized")
+		return 0, fmt.Errorf("WAL not initialized")
 	}
 
 	// Check WAL file size limit
@@ -657,7 +666,7 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 						attribute.String("reason", "wal_size_limit_exceeded"),
 					))
 				}
-				return fmt.Errorf("WAL size limit exceeded")
+				return 0, fmt.Errorf("WAL size limit exceeded")
 			}
 		}
 	}
@@ -665,7 +674,7 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 	// Marshal record to JSON (simple format)
 	data, err := json.Marshal(record)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// Write to WAL with newline delimiter
@@ -673,7 +682,7 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 		// Mark WAL as broken on write errors
 		ow.walBroken = true
 		ow.errorf("WAL write failed, marking as broken: %v", err)
-		return err
+		return 0, err
 	}
 
 	// Sync to disk
@@ -681,14 +690,21 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 		// Mark WAL as broken on sync errors
 		ow.walBroken = true
 		ow.errorf("WAL sync failed, marking as broken: %v", err)
-		return err
+		return 0, err
 	}
 
-	return nil
+	return len(data) + 1, nil
 }
 
-// addToBatch adds a record to the current batch
-func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
+// maxInMemoryBatchBytes caps the memory held by the in-memory batch. The
+// batch is already bounded by record count (max_batch_size), but records are
+// as large as the log entries Caddy writes, so a count cap alone does not
+// bound memory. Records dropped here are already in the WAL.
+const maxInMemoryBatchBytes = 8 << 20 // 8 MiB
+
+// addToBatch adds a record of the given encoded size to the current batch.
+// The batch is bounded both by record count and by bytes.
+func (ow *otlpWriter) addToBatch(record *logspb.LogRecord, size int) {
 	ow.mu.Lock()
 	defer ow.mu.Unlock()
 
@@ -708,13 +724,50 @@ func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
 		return
 	}
 
+	// Bound the batch in bytes as well: a few large log records must not be
+	// able to hold as much memory as thousands of small ones. The first
+	// record of a batch is always accepted, so a single large record is
+	// still exported.
+	if len(ow.batch) > 0 && ow.batchBytes+size > maxInMemoryBatchBytes {
+		ow.warnf("Batch memory limit (%d bytes) reached, dropping log to prevent memory exhaustion", maxInMemoryBatchBytes)
+		if ow.droppedLogs != nil {
+			ctx := context.Background()
+			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("reason", "max_batch_bytes_exceeded"),
+			))
+		}
+		return
+	}
+
 	ow.batch = append(ow.batch, record)
+	ow.batchBytes += size
 
 	// Trigger batch send if size threshold reached
 	if len(ow.batch) >= ow.config.BatchSize {
 		select {
 		case ow.batchCh <- struct{}{}:
 		default:
+		}
+	}
+}
+
+// awaitBatchRoom blocks until the in-memory batch can take another record,
+// or the writer shuts down. It returns false when the writer is closing, so
+// callers streaming records into the batch can stop.
+func (ow *otlpWriter) awaitBatchRoom() bool {
+	for {
+		ow.mu.Lock()
+		closed := ow.closed
+		room := len(ow.batch) < ow.config.MaxBatchSize &&
+			ow.batchBytes < maxInMemoryBatchBytes
+		ow.mu.Unlock()
+		if closed || room {
+			return !closed
+		}
+		select {
+		case <-ow.stopCh:
+			return false
+		case <-time.After(2 * time.Millisecond):
 		}
 	}
 }
@@ -749,6 +802,7 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 
 	batch := ow.batch
 	ow.batch = nil
+	ow.batchBytes = 0
 	ow.mu.Unlock()
 
 	ctx := context.Background()
@@ -930,6 +984,20 @@ func (ow *otlpWriter) truncateWAL() {
 	ow.walMu.Lock()
 	defer ow.walMu.Unlock()
 
+	if ow.walReplaying {
+		// A successful send while the WAL replay is still reading the file
+		// must not truncate it: records the replay has not read yet would be
+		// lost. Truncate once the replay has finished instead.
+		ow.walTruncatePending = true
+		ow.debugf("deferring WAL truncation until replay finishes")
+		return
+	}
+
+	ow.truncateWALLocked()
+}
+
+// truncateWALLocked truncates the WAL; ow.walMu must be held.
+func (ow *otlpWriter) truncateWALLocked() {
 	if ow.walFile == nil {
 		return
 	}
@@ -963,7 +1031,11 @@ func (ow *otlpWriter) truncateWAL() {
 	ow.debugf("WAL truncated successfully")
 }
 
-// replayWAL replays unsent logs from the WAL
+// replayWAL replays unsent logs from the WAL. The WAL is streamed through
+// the bounded in-memory batch: records are handed to the batch as fast as it
+// drains, so replaying a WAL of any size holds at most one batch in memory
+// (loading the whole WAL at once is what exhausted the memory of small
+// containers after a restart).
 func (ow *otlpWriter) replayWAL() {
 	// Check if we're shutting down
 	select {
@@ -974,7 +1046,22 @@ func (ow *otlpWriter) replayWAL() {
 
 	ow.walMu.Lock()
 	walPath := ow.walPath
+	ow.walReplaying = true
 	ow.walMu.Unlock()
+
+	// Apply a truncation that was deferred while this replay was running
+	// (a send succeeded mid-replay), but only after the whole file has been
+	// read, so unread records are not wiped.
+	defer func() {
+		ow.walMu.Lock()
+		ow.walReplaying = false
+		pending := ow.walTruncatePending
+		ow.walTruncatePending = false
+		if pending {
+			ow.truncateWALLocked()
+		}
+		ow.walMu.Unlock()
+	}()
 
 	// Open WAL for reading
 	f, err := os.Open(walPath)
@@ -984,7 +1071,7 @@ func (ow *otlpWriter) replayWAL() {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
-	var records []*logspb.LogRecord
+	replayed := 0
 
 	for scanner.Scan() {
 		// Check for shutdown signal periodically
@@ -999,26 +1086,23 @@ func (ow *otlpWriter) replayWAL() {
 		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
 			continue // Skip invalid entries
 		}
-		records = append(records, &record)
+
+		// Wait until the in-memory batch has room for this record: this is
+		// what bounds the replay's memory to one batch instead of the whole
+		// WAL, and what lets records be exported while the replay runs.
+		if !ow.awaitBatchRoom() {
+			ow.debugf("WAL replay aborted during batch addition")
+			return
+		}
+		ow.addToBatch(&record, len(scanner.Bytes()))
+		replayed++
 	}
 
-	if len(records) == 0 {
+	if replayed == 0 {
 		return
 	}
 
-	ow.infof("Replaying %d logs from WAL", len(records))
-
-	// Add replayed records to batch
-	for _, record := range records {
-		// Check for shutdown before each batch addition
-		select {
-		case <-ow.stopCh:
-			ow.debugf("WAL replay aborted during batch addition")
-			return
-		default:
-		}
-		ow.addToBatch(record)
-	}
+	ow.infof("Replayed %d logs from WAL", replayed)
 
 	// Trigger send
 	select {
