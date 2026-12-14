@@ -1140,6 +1140,16 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("invalid max_batch_size: %v", err)
 				}
 				w.MaxBatchSize = size
+			case "max_wal_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int64
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_wal_size: %v", err)
+				}
+				w.MaxWALSize = size
 			case "batch_timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
