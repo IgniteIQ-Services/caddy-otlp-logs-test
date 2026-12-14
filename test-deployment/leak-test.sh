@@ -266,8 +266,16 @@ diagnostics() {
     fi
     echo '--- caddy logs, last 12 lines'
     if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 12 "$CADDY_SERVICE" 2>&1 | cut -c1-300; fi
-    echo '--- loader logs, last 6 lines'
-    if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 6 "$LOADER_SERVICE" 2>&1 | cut -c1-300; fi
+    echo '--- loader failures since the outage began'
+    if [ "$DEPLOYED" -eq 1 ] && [ -n "${OUTAGE_SINCE:-}" ]; then
+        # the loader's wget -q prints nothing on success, so every line it
+        # prints is a failure; print the count only (the last lines alone
+        # read like a failed load even when the load never stopped)
+        local loader_failures
+        loader_failures="$(docker service logs --since "$OUTAGE_SINCE" "$LOADER_SERVICE" 2>/dev/null \
+            | grep -c -F 'wget' || true)"
+        echo "loaderFailuresSinceOutage=${loader_failures} (since ${OUTAGE_SINCE})"
+    fi
     } 1>&2
     set -e
 }
@@ -601,6 +609,11 @@ main() {
         || fail_run 'the mock OTLP server never converged with MOCK_HANG=1'
     confirm_outage "$otlp_task_new" \
         || fail_run "the outage was never confirmed: no MOCK_HANG=1 startup line from the mock task ${otlp_task_new}"
+    # the loader-failure count in the diagnostics counts from here: the
+    # stack's DNS can take seconds to resolve 'caddy', and startup rows of
+    # "wget: bad address 'caddy:80'" from before the outage are not
+    # evidence about the load during it
+    OUTAGE_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
     start="$SECONDS"
     FAILED_THIS_PHASE=0
