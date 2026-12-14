@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -62,7 +65,12 @@ func (s *MockOTLPServer) Export(ctx context.Context, req *collectorlogspb.Export
 	s.mu.RUnlock()
 
 	if delay > 0 {
-		time.Sleep(delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			s.errorCount.Add(1)
+			return nil, status.Error(codes.Canceled, "client cancelled during delay")
+		}
 	}
 
 	// Simulate random failures
@@ -101,21 +109,97 @@ func (s *MockOTLPServer) SetOutage(enabled bool) {
 	}
 }
 
-func (s *MockOTLPServer) PrintStats() {
-	requests := s.requestCount.Load()
-	logs := s.logRecordCount.Load()
-	errors := s.errorCount.Load()
-	lastReq := s.lastRequestTime.Load()
+// StatsSnapshot is the JSON shape served on the control endpoint
+type StatsSnapshot struct {
+	Requests   int64 `json:"requests"`
+	LogRecords int64 `json:"log_records"`
+	Errors     int64 `json:"errors"`
+	Outage     bool  `json:"outage"`
+	DelayMS    int64 `json:"delay_ms"`
+}
 
+func (s *MockOTLPServer) Snapshot() StatsSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return StatsSnapshot{
+		Requests:   s.requestCount.Load(),
+		LogRecords: s.logRecordCount.Load(),
+		Errors:     s.errorCount.Load(),
+		Outage:     s.simulateOutage,
+		DelayMS:    s.responseDelay.Milliseconds(),
+	}
+}
+
+func (s *MockOTLPServer) PrintStats() {
+	snap := s.Snapshot()
 	var lastReqStr string
-	if lastReq > 0 {
-		lastReqStr = time.Unix(lastReq, 0).Format("15:04:05")
+	if last := s.lastRequestTime.Load(); last > 0 {
+		lastReqStr = time.Unix(last, 0).Format("15:04:05")
 	} else {
 		lastReqStr = "never"
 	}
-
+	elapsed := time.Now().Unix() - startTime + 1
 	fmt.Printf("[STATS] Requests: %d | Logs: %d | Errors: %d | Last: %s | Rate: %.2f req/s\n",
-		requests, logs, errors, lastReqStr, float64(logs)/float64(time.Now().Unix()-startTime+1))
+		snap.Requests, snap.LogRecords, snap.Errors, lastReqStr, float64(snap.LogRecords)/float64(elapsed))
+}
+
+// startControlServer serves runtime control endpoints (stats, outage, delay,
+// fail rate) for the end-to-end regression tests. It is only started when
+// MOCK_CONTROL_ADDR is set; production/docker-compose use never sets it.
+func startControlServer(addr string, server *MockOTLPServer) *http.Server {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(server.Snapshot())
+	})
+
+	mux.HandleFunc("/outage", func(w http.ResponseWriter, r *http.Request) {
+		if set := r.URL.Query().Get("set"); set != "" {
+			server.SetOutage(set == "1" || set == "true")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(server.Snapshot())
+	})
+
+	mux.HandleFunc("/delay", func(w http.ResponseWriter, r *http.Request) {
+		if ms := r.URL.Query().Get("ms"); ms != "" {
+			if v, err := strconv.Atoi(ms); err == nil && v >= 0 {
+				server.SetResponseDelay(time.Duration(v) * time.Millisecond)
+			} else {
+				http.Error(w, "invalid ms", http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(server.Snapshot())
+	})
+
+	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) {
+		if rate := r.URL.Query().Get("rate"); rate != "" {
+			if v, err := strconv.ParseFloat(rate, 64); err == nil && v >= 0 && v <= 1 {
+				server.SetFailureRate(v)
+			} else {
+				http.Error(w, "invalid rate", http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(server.Snapshot())
+	})
+
+	srv := &http.Server{Addr: addr, Handler: mux}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("Failed to listen on control addr %s: %v", addr, err)
+	}
+	log.Printf("[OTLP] Control endpoint listening on %s", ln.Addr().String())
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("[OTLP] Control server error: %v", err)
+		}
+	}()
+	return srv
 }
 
 var startTime int64
@@ -128,8 +212,19 @@ func main() {
 		responseDelay: 0,
 	}
 
+	// Configurable listen address for out-of-Docker use (tests); the default
+	// keeps docker-compose behavior identical.
+	listenAddr := ":4317"
+	if v := os.Getenv("MOCK_LISTEN_ADDR"); v != "" {
+		listenAddr = v
+	}
+
+	// The scripted failure scenarios default to ON (the historical behavior
+	// used by docker-compose); tests opt out with MOCK_SCENARIOS=false.
+	runScenarios := os.Getenv("MOCK_SCENARIOS") != "false"
+
 	// Start gRPC server
-	listener, err := net.Listen("tcp", ":4317")
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		log.Fatalf("Failed to listen: %v", err)
 	}
@@ -148,40 +243,47 @@ func main() {
 		}
 	}()
 
-	// Simulate various failure scenarios
-	go func() {
-		time.Sleep(30 * time.Second)
-		log.Println("[TEST] Starting failure scenario testing...")
+	if runScenarios {
+		// Simulate various failure scenarios
+		go func() {
+			time.Sleep(30 * time.Second)
+			log.Println("[TEST] Starting failure scenario testing...")
 
-		// Scenario 1: Random failures (10% failure rate)
-		log.Println("[TEST] Scenario 1: 10% random failures for 30s")
-		server.SetFailureRate(0.1)
-		time.Sleep(30 * time.Second)
-		server.SetFailureRate(0.0)
+			// Scenario 1: Random failures (10% failure rate)
+			log.Println("[TEST] Scenario 1: 10% random failures for 30s")
+			server.SetFailureRate(0.1)
+			time.Sleep(30 * time.Second)
+			server.SetFailureRate(0.0)
 
-		// Scenario 2: High latency
-		log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
-		server.SetResponseDelay(500 * time.Millisecond)
-		time.Sleep(30 * time.Second)
-		server.SetResponseDelay(0)
+			// Scenario 2: High latency
+			log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
+			server.SetResponseDelay(500 * time.Millisecond)
+			time.Sleep(30 * time.Second)
+			server.SetResponseDelay(0)
 
-		// Scenario 3: Complete outage
-		log.Println("[TEST] Scenario 3: Complete outage for 30s")
-		server.SetOutage(true)
-		time.Sleep(30 * time.Second)
-		server.SetOutage(false)
-
-		// Scenario 4: Rapid cycling (simulates rolling updates)
-		log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
-		for i := 0; i < 12; i++ {
+			// Scenario 3: Complete outage
+			log.Println("[TEST] Scenario 3: Complete outage for 30s")
 			server.SetOutage(true)
-			time.Sleep(2 * time.Second)
+			time.Sleep(30 * time.Second)
 			server.SetOutage(false)
-			time.Sleep(3 * time.Second)
-		}
 
-		log.Println("[TEST] All failure scenarios complete - running normally")
-	}()
+			// Scenario 4: Rapid cycling (simulates rolling updates)
+			log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
+			for i := 0; i < 12; i++ {
+				server.SetOutage(true)
+				time.Sleep(2 * time.Second)
+				server.SetOutage(false)
+				time.Sleep(3 * time.Second)
+			}
+
+			log.Println("[TEST] All failure scenarios complete - running normally")
+		}()
+	}
+
+	// Optional HTTP control endpoint for the regression e2e tests
+	if controlAddr := os.Getenv("MOCK_CONTROL_ADDR"); controlAddr != "" {
+		startControlServer(controlAddr, server)
+	}
 
 	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -194,7 +296,7 @@ func main() {
 		grpcServer.GracefulStop()
 	}()
 
-	log.Println("[OTLP] Mock OTLP server listening on :4317")
+	log.Printf("[OTLP] Mock OTLP server listening on %s", listenAddr)
 	log.Println("[OTLP] Ready to receive logs")
 
 	if err := grpcServer.Serve(listener); err != nil {
