@@ -3,233 +3,583 @@
 #
 # Reproduces the report's scenario on a Docker swarm with the code of this
 # checkout: steady request load through Caddy while the OTLP endpoint is up,
-# then an export outage (endpoint scaled to 0), then the endpoint back. The
-# writer's memory must stay bounded through the outage and come back down
-# after it; the report showed it grow until the 256M limit killed the
-# container.
+# then an export outage, then the endpoint back. The writer's memory must
+# stay bounded through the outage; the report showed it grow until the 256M
+# limit killed the container.
 #
-# Usage:
+# The outage is an endpoint that accepts the connection and never answers
+# (MOCK_HANG=1 on the mock OTLP service, switched on and off by this script
+# with `docker service update --env-add/--env-rm`): every export attempt
+# then runs into the writer's timeout, so the records that cannot be
+# exported pile up in memory for the whole outage. An endpoint that refuses
+# the connection (service scaled to 0) only holds what arrives during one
+# retry cycle and cannot show the leak.
+#
+# Usage (from test-deployment/):
 #   ./leak-test.sh            run the test (needs a usable Docker)
 #   ./leak-test.sh selftest   check the script itself, no Docker needed
 #
-# Exit codes: 0 = no leak, 1 = leak, 2 = could not run.
+# Exit codes: 0 = no leak, 1 = leak, 2 = could not run. The last line the
+# script prints on stdout is the RESULT line with its numbers.
 #
-# It builds its own images (caddy-otlp-leak:test, mock-otlp-server-leak:test)
-# and its own stack (otlpleaktest); it touches no other stack, image or
-# volume, and it never prunes anything. It initializes a swarm only if there
-# is none, and leaves it only if it initialized it.
+# It builds its own two images (caddy-otlp-leak:test, mock-otlp-server-leak:
+# test — they are reused by the next run and are never removed by this
+# script) from a copy of the checkout without .git, because `docker stack
+# deploy` never builds. It deploys its own stack (otlpleaktest) and touches
+# no other stack, container, image or volume, and it never prunes anything.
+# It initializes a swarm only if there is none, and leaves it only if it
+# initialized it. The whole run ends within 20 minutes when the image layers
+# are warm (the first build ever needs the network and takes longer).
+#
+# A Caddy task's memory comes from `docker stats --no-stream` (never from
+# container inspection). The verdict catches both ways the leak shows: the
+# growth of a Caddy task's memory beyond LEAK_THRESHOLD_MIB during the
+# outage, taken per task against that task's own flat value with the
+# endpoint up; and a Caddy task that was killed, replaced or is not running
+# at the end. A sample that could not be taken counts as a failed sample
+# and is never replaced by the last value; too many failed samples, fewer
+# Caddy tasks than replicas, or a load too low to show the leak end with
+# exit 2.
 
 set -eu
 
 STACK_NAME="otlpleaktest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.leak-test.yml"
 CADDYFILE="${SCRIPT_DIR}/Caddyfile"
 
 OTLP_SERVICE="${STACK_NAME}_otlp-server"
 CADDY_SERVICE="${STACK_NAME}_caddy"
+LOADER_SERVICE="${STACK_NAME}_loader"
+
+CADDY_IMAGE="caddy-otlp-leak:test"
+OTLP_IMAGE="mock-otlp-server-leak:test"
 
 # Tunables (all overridable from the environment).
-FLAT_TIMEOUT="${FLAT_TIMEOUT:-360}"        # seconds waiting for a flat baseline
-FLAT_WINDOW="${FLAT_WINDOW:-6}"            # consecutive samples that count as flat
+CADDY_REPLICAS="${CADDY_REPLICAS:-2}"
+DEPLOY_TIMEOUT="${DEPLOY_TIMEOUT:-240}"          # seconds for the tasks to come up
+FLAT_TIMEOUT="${FLAT_TIMEOUT:-300}"              # seconds waiting for a flat baseline
+FLAT_WINDOW="${FLAT_WINDOW:-6}"                  # consecutive samples that count as flat
 FLAT_TOLERANCE_MIB="${FLAT_TOLERANCE_MIB:-8}"
-OUTAGE_DURATION="${OUTAGE_DURATION:-300}"  # seconds with the endpoint scaled to 0
-RECOVERY_WAIT="${RECOVERY_WAIT:-90}"       # seconds after the endpoint returns
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-10}"
+LOAD_PROBE_SECONDS="${LOAD_PROBE_SECONDS:-15}"   # two mock readings this far apart
+MIN_LOG_RATE="${MIN_LOG_RATE:-100}"              # logs/s the mock must receive, both tasks
+OUTAGE_DURATION="${OUTAGE_DURATION:-210}"        # seconds with the endpoint hanging
 OUTAGE_SAMPLE_INTERVAL="${OUTAGE_SAMPLE_INTERVAL:-15}"
+OTLP_CONVERGE_TIMEOUT="${OTLP_CONVERGE_TIMEOUT:-90}"
+RECOVERY_WAIT="${RECOVERY_WAIT:-90}"
 LEAK_THRESHOLD_MIB="${LEAK_THRESHOLD_MIB:-64}"
-CLEANUP_DEADLINE="${CLEANUP_DEADLINE:-120}" # seconds to tear the stack down
+MAX_FAILED_SAMPLES="${MAX_FAILED_SAMPLES:-3}"    # per phase
+CLEANUP_DEADLINE="${CLEANUP_DEADLINE:-150}"      # seconds to tear the stack down
 
 INITIALIZED_SWARM=0
+DEPLOYED=0
 CLEANING_UP=0
+RUNROOT=""
+WORK=""
+SAMPLES_LOG=""
+FAILED_THIS_PHASE=0
 
 log() { printf '[leak-test] %s\n' "$*"; }
 err() { printf '[leak-test] ERROR: %s\n' "$*" >&2; }
 
-cannot_run() {
-    err "$*"
-    exit 2
+# ---------------------------------------------------------------- parsing
+
+# mem_field_to_mib <usage> — "205.8MiB / 256MiB" (or "1.023GiB", "512KiB",
+# "734B") to MiB on stdout. docker stats prints the value and its unit with
+# no space between them and bases every unit on 1024. Returns 1 when the
+# field cannot be parsed (the caller counts that as a failed sample).
+mem_field_to_mib() {
+    local usage num unit
+    usage="${1%% *}"                 # drop " / 256MiB" when present
+    num="${usage%%[A-Za-z]*}"        # value ends at the first letter
+    unit="$(printf '%s' "${usage#"$num"}" | tr -d 'iI' | tr '[:lower:]' '[:upper:]')"
+    num="${num//,/}"                 # some locales group thousands with a comma
+    case "$num" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    case "$unit" in
+        B)  awk -v v="$num" 'BEGIN { printf "%.6f", v / 1048576 }' ;;
+        KB) awk -v v="$num" 'BEGIN { printf "%.6f", v / 1024 }' ;;
+        MB) awk -v v="$num" 'BEGIN { printf "%.3f", v }' ;;
+        GB) awk -v v="$num" 'BEGIN { printf "%.3f", v * 1024 }' ;;
+        TB) awk -v v="$num" 'BEGIN { printf "%.3f", v * 1048576 }' ;;
+        *)  return 1 ;;
+    esac
 }
 
-# verdict <mem_flat_mib> <mem_outage_end_mib> <mem_final_mib> <threshold_mib>
-# Prints the verdict line and returns 0 (no leak) or 1 (leak).
-verdict() {
-    local mem_flat="$1" mem_outage="$2" mem_final="$3" threshold="$4"
-    local grew_outage grew_final
-    grew_outage=$(awk -v a="$mem_outage" -v b="$mem_flat" 'BEGIN { printf "%.1f", a - b }')
-    grew_final=$(awk -v a="$mem_final" -v b="$mem_flat" 'BEGIN { printf "%.1f", a - b }')
-    if awk -v a="$mem_outage" -v f="$mem_flat" -v t="$threshold" 'BEGIN { exit !(a - f > t) }' \
-        || awk -v a="$mem_final" -v f="$mem_flat" -v t="$threshold" 'BEGIN { exit !(a - f > t) }'; then
-        printf 'LEAK: caddy memory grew beyond the threshold during the outage (flat=%.1f MiB, outage-end=%.1f MiB, final=%.1f MiB, threshold=%s MiB, growth-outage=%s MiB, growth-final=%s MiB)\n' \
-            "$mem_flat" "$mem_outage" "$mem_final" "$threshold" "$grew_outage" "$grew_final"
-        return 1
+# slot_of_name <container-name> — "otlpleaktest_caddy.1.abc" -> "1" (the
+# replica slot; it survives task replacements, the suffix does not).
+slot_of_name() {
+    local n="$1"
+    n="${n#*"${STACK_NAME}_caddy."}"
+    printf '%s' "${n%%.*}"
+}
+
+# dead_task_rows — reads `docker service ps` rows (name<TAB>desired=<TAB>
+# current=<TAB>error=) on stdin, prints the rows of tasks that are not
+# running now (killed, failed, shut down: replaced).
+dead_task_rows() {
+    awk -F'\t' '{ cur = $3; sub(/^current=/, "", cur); cur = substr(cur, 1, 7); if (cur != "Running") print }'
+}
+
+# growth_is_leak <flat-mib> <peak-mib> <threshold-mib> — a task's memory
+# grew beyond the threshold during the outage against its own flat value.
+growth_is_leak() {
+    awk -v p="$2" -v f="$1" -v t="$3" 'BEGIN { exit !(p - f > t) }'
+}
+
+# ------------------------------------------------------------- bookkeeping
+
+update_max() { # <slot> <mib> — keep the highest outage sample per slot
+    local f="${WORK}/outagemax.$1" cur="$2" old
+    if [ -s "$f" ]; then
+        old="$(tail -1 "$f")"
+        if awk -v a="$cur" -v b="$old" 'BEGIN { exit !(a > b) }'; then
+            printf '%s\n' "$cur" > "$f"
+        fi
+    else
+        printf '%s\n' "$cur" > "$f"
     fi
-    printf 'NO-LEAK: caddy memory stayed bounded (flat=%.1f MiB, outage-end=%.1f MiB, final=%.1f MiB, threshold=%s MiB, growth-outage=%s MiB, growth-final=%s MiB)\n' \
-        "$mem_flat" "$mem_outage" "$mem_final" "$threshold" "$grew_outage" "$grew_final"
+}
+
+slot_is_flat() { # <slot> — last FLAT_WINDOW samples within FLAT_TOLERANCE_MIB
+    local f="${WORK}/hist.flat.$1"
+    [ -s "$f" ] || return 1
+    tail -"$FLAT_WINDOW" "$f" | awk -v t="$FLAT_TOLERANCE_MIB" '
+        NR == 1 { min = $1; max = $1 }
+        { if ($1 < min) min = $1; if ($1 > max) max = $1 }
+        END { exit !(NR >= 1 && max - min <= t) }'
+}
+
+# take_sample <phase> <elapsed-s> — one docker stats pass over the running
+# caddy task containers. Returns 0 when every replica answered with a
+# parsable value; 1 otherwise (a failed sample: counted, never faked).
+take_sample() {
+    local phase="$1" t="$2" ids out count name usage perc slot mib
+    ids="$(docker ps -q --filter "label=com.docker.swarm.service.name=${CADDY_SERVICE}" 2>/dev/null)" || return 1
+    [ -n "$ids" ] || return 1
+    out="$(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}' $ids 2>/dev/null)" || return 1
+    count="$(printf '%s\n' "$out" | grep -c . || true)"
+    [ "$count" -eq "$CADDY_REPLICAS" ] || return 1
+    # parse every line first: a sample that cannot be taken fully is a
+    # failed sample, never a partially recorded one
+    : > "${WORK}/sample.now"
+    while IFS=$'\t' read -r name usage perc; do
+        [ -n "$name" ] || continue
+        slot="$(slot_of_name "$name")"
+        mib="$(mem_field_to_mib "$usage")" || return 1
+        printf '%s\t%s\t%s\t%s\n' "$slot" "$mib" "$usage" "$perc" >> "${WORK}/sample.now"
+    done <<EOF
+$out
+EOF
+    # record and print only complete samples
+    while IFS=$'\t' read -r slot mib usage perc; do
+        printf '%s\n' "$mib" >> "${WORK}/hist.${phase}.${slot}"
+        printf 'SAMPLE %s t=%ss caddy.%s mem=%sMiB (%s, %s)\n' "$phase" "$t" "$slot" "$mib" "$usage" "$perc" | tee -a "$SAMPLES_LOG"
+    done < "${WORK}/sample.now"
     return 0
 }
 
+# note_failed_sample <phase> — count it, and stop the run when there are
+# too many: the test must not pass because it measured nothing.
+note_failed_sample() {
+    FAILED_THIS_PHASE=$((FAILED_THIS_PHASE + 1))
+    log "sample FAILED (${1}, ${FAILED_THIS_PHASE}/${MAX_FAILED_SAMPLES} allowed)"
+    if [ "$FAILED_THIS_PHASE" -gt "$MAX_FAILED_SAMPLES" ]; then
+        fail_run "too many failed memory samples in phase ${1}"
+    fi
+}
+
+caddy_task_rows() {
+    docker service ps "$CADDY_SERVICE" --no-trunc \
+        --format '{{.Name}}\tdesired={{.DesiredState}}\tcurrent={{.CurrentState}}\terror={{.Error}}' 2>/dev/null || true
+}
+
+mock_logs_count() { # logs the mock received, from its latest [STATS] line
+    docker service logs --tail 6 "$OTLP_SERVICE" 2>/dev/null \
+        | grep -o 'Logs: [0-9]*' | tail -1 | grep -o '[0-9]*$' || true
+}
+
+# diagnostics — everything needed to understand the outcome; safe to call
+# on any exit path (never fails, never fakes a number).
+diagnostics() {
+    set +e
+    echo '--- memory samples, in order'
+    if [ -n "$SAMPLES_LOG" ] && [ -s "$SAMPLES_LOG" ]; then cat "$SAMPLES_LOG"; else echo '(no samples taken)'; fi
+    echo '--- caddy service tasks (state and error)'
+    if [ "$DEPLOYED" -eq 1 ]; then caddy_task_rows; else echo '(stack was never deployed)'; fi
+    echo '--- logs the mock OTLP server received (its latest [STATS] line)'
+    if [ "$DEPLOYED" -eq 1 ]; then
+        docker service logs --tail 4 "$OTLP_SERVICE" 2>&1 | grep '\[STATS\]' | tail -1 | cut -c1-200
+        [ -n "$(mock_logs_count)" ] || echo '(no [STATS] line found)'
+    else
+        echo '(stack was never deployed)'
+    fi
+    echo '--- caddy logs, last 12 lines'
+    if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 12 "$CADDY_SERVICE" 2>&1 | cut -c1-300; fi
+    echo '--- loader logs, last 6 lines'
+    if [ "$DEPLOYED" -eq 1 ]; then docker service logs --tail 6 "$LOADER_SERVICE" 2>&1 | cut -c1-300; fi
+    set -e
+}
+
+# numbers_so_far — the per-slot flat/peak/final numbers for the RESULT line.
+numbers_so_far() {
+    local slot flat peak growth out="" n
+    for f in "${WORK}"/hist.flat.*; do
+        [ -e "$f" ] || continue
+        slot="${f##*.}"
+        flat="$(tail -1 "$f")"
+        peak="$flat"
+        [ -s "${WORK}/outagemax.$slot" ] && peak="$(tail -1 "${WORK}/outagemax.$slot")"
+        growth="$(awk -v a="$peak" -v b="$flat" 'BEGIN { printf "%.1f", a - b }')"
+        out="${out}caddy.${slot} flat=${flat}MiB outagePeak=${peak}MiB growth=${growth}MiB; "
+    done
+    [ -n "$out" ] || out="(no per-task numbers) "
+    printf '%s' "$out"
+}
+
+fail_run() { # could not run: exit 2, with every number the run did get
+    err "$1"
+    diagnostics
+    printf 'RESULT: COULD-NOT-RUN exit=2 — %s; %sfailedSamples=%s; mockLogsReceived=%s\n' \
+        "$1" "$(numbers_so_far)" "${FAILED_THIS_PHASE:-0}" "$(mock_logs_count || echo unknown)"
+    exit 2
+}
+
+# ----------------------------------------------------------------- cleanup
+
 cleanup() {
-    [ "$CLEANING_UP" -eq 1 ] && return
+    local rc="$?"
+    [ "${CLEANING_UP:-0}" -eq 1 ] && return
     CLEANING_UP=1
-    log "cleanup: removing stack ${STACK_NAME} (deadline ${CLEANUP_DEADLINE}s)"
-    docker stack rm "$STACK_NAME" >/dev/null 2>&1 || true
-    local deadline=$((SECONDS + CLEANUP_DEADLINE))
-    while [ "$SECONDS" -lt "$deadline" ]; do
-        if ! docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME"; then
-            break
+    {
+        if [ "$DEPLOYED" -eq 1 ]; then
+            printf '[leak-test] cleanup: removing stack %s (deadline %ss)\n' "$STACK_NAME" "$CLEANUP_DEADLINE" >&2
+            docker stack rm "$STACK_NAME" >/dev/null 2>&1 || true
+            local deadline=$((SECONDS + CLEANUP_DEADLINE))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+                if ! docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME" \
+                    && ! docker network ls --format '{{.Name}}' 2>/dev/null | grep -qx "${STACK_NAME}_otlp-leak-net" \
+                    && ! docker config ls --format '{{.Name}}' 2>/dev/null | grep -qx "${STACK_NAME}_caddyfile" \
+                    && [ "$(docker ps -aq --filter "label=com.docker.stack.namespace=${STACK_NAME}" 2>/dev/null | grep -c . || true)" -eq 0 ] \
+                    && [ "$(docker volume ls -q --filter "label=com.docker.stack.namespace=${STACK_NAME}" 2>/dev/null | grep -c . || true)" -eq 0 ]; then
+                    break
+                fi
+                sleep 3
+            done
+            if docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME" \
+                || [ "$(docker ps -aq --filter "label=com.docker.stack.namespace=${STACK_NAME}" 2>/dev/null | grep -c . || true)" -gt 0 ]; then
+                err "stack ${STACK_NAME} (or its containers) did not disappear within ${CLEANUP_DEADLINE}s"
+            fi
         fi
-        sleep 3
-    done
-    if docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME"; then
-        err "stack ${STACK_NAME} did not disappear within ${CLEANUP_DEADLINE}s"
-    fi
-    if [ "$INITIALIZED_SWARM" -eq 1 ]; then
-        log "cleanup: leaving the swarm this script initialized"
-        docker swarm leave --force >/dev/null 2>&1 || true
-    fi
+        if [ "$INITIALIZED_SWARM" -eq 1 ]; then
+            printf '[leak-test] cleanup: leaving the swarm this script initialized\n' >&2
+            docker swarm leave --force >/dev/null 2>&1 || true
+        fi
+        if [ -n "$RUNROOT" ] && [ -f "${RUNROOT}/.otlpleaktest-runroot" ]; then
+            # the directory this run created (marker checked): the build
+            # copy without .git and the samples; nothing else ever lives there
+            rm -rf "${RUNROOT:?}"
+        fi
+    } || true
+    exit "$rc"
 }
 
-# mem_of_service <service> — summed MiB of the running tasks of a service.
-mem_of_service() {
-    local service="$1" ids mem value unit total=0
-    ids="$(docker ps -q --filter "label=com.docker.swarm.service.name=${service}")" || return 1
-    [ -n "$ids" ] || { echo "0"; return 0; }
-    # shellcheck disable=SC2086
-    while IFS=$'\t' read -r _ mem; do
-        value="${mem%% *}"
-        unit="${mem#* }"
-        case "$unit" in
-            MiB|MiB/*) total="$(awk -v t="$total" -v v="$value" 'BEGIN { print t + v }')" ;;
-            GiB|GiB/*) total="$(awk -v t="$total" -v v="$value" 'BEGIN { print t + v * 1024 }')" ;;
-            KiB|KiB/*) total="$(awk -v t="$total" -v v="$value" 'BEGIN { print t + v / 1024 }')" ;;
-            B)         total="$(awk -v t="$total" -v v="$value" 'BEGIN { print t + v / 1048576 }')" ;;
-            *)         total="$(awk -v t="$total" -v v="$value" 'BEGIN { print t + v / 1048576 }')" ;;
-        esac
-    done <<EOF
-$(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}' $ids 2>/dev/null || true)
-EOF
-    awk -v t="$total" 'BEGIN { printf "%.1f", t }'
-}
-
-# wait_for_flat <label> — samples caddy memory until FLAT_WINDOW consecutive
-# samples stay within FLAT_TOLERANCE_MIB of the first sample of the window.
-# Sets FLAT_MEM on success; returns 1 on timeout.
-wait_for_flat() {
-    local label="$1" start="$SECONDS" baseline="" sample i within=0 line
-    FLAT_MEM=""
-    while [ $((SECONDS - start)) -lt "$FLAT_TIMEOUT" ]; do
-        sample="$(mem_of_service "$CADDY_SERVICE")" || return 1
-        line="$(date +%H:%M:%S) ${label} caddy=${sample}MiB"
-        if [ -z "$baseline" ]; then
-            baseline="$sample"; within=1
-        elif awk -v s="$sample" -v b="$baseline" -v t="$FLAT_TOLERANCE_MIB" 'BEGIN { exit !(s - b > t) }'; then
-            baseline="$sample"; within=1
-        else
-            within=$((within + 1))
-        fi
-        log "sample: ${line} (flat ${within}/${FLAT_WINDOW})"
-        [ "$within" -ge "$FLAT_WINDOW" ] && { FLAT_MEM="$sample"; return 0; }
-        sleep "$SAMPLE_INTERVAL"
-    done
-    return 1
-}
+# ---------------------------------------------------------------- selftest
 
 selftest() {
-    log "selftest: files"
-    [ -f "$COMPOSE_FILE" ] || { err "missing $COMPOSE_FILE"; exit 2; }
-    [ -f "$CADDYFILE" ] || { err "missing $CADDYFILE"; exit 2; }
+    local bad=0 mib
+
+    log 'selftest: files'
+    [ -f "$COMPOSE_FILE" ] || { err "missing $COMPOSE_FILE"; bad=1; }
+    [ -f "$CADDYFILE" ] || { err "missing $CADDYFILE"; bad=1; }
+    [ -f "${SCRIPT_DIR}/mock-otlp-server/main.go" ] || { err "missing mock-otlp-server/main.go"; bad=1; }
     grep -q 'endpoint otlp-server:4317' "$CADDYFILE" \
-        || { err "$CADDYFILE does not use endpoint otlp-server:4317"; exit 2; }
+        || { err "$CADDYFILE does not use endpoint otlp-server:4317"; bad=1; }
     grep -q 'MOCK_DISABLE_SCENARIOS=1' "$COMPOSE_FILE" \
-        || { err "$COMPOSE_FILE must disable the mock's built-in scenarios"; exit 2; }
-    log "selftest: verdict function"
-    if verdict 100 100 100 64 > /dev/null; then
-        log "selftest: flat memory -> NO-LEAK (exit 0) ok"
-    else
-        err "verdict of a flat run must be NO-LEAK"; exit 2
+        || { err "$COMPOSE_FILE must disable the mock's built-in scenarios"; bad=1; }
+    grep -q 'MOCK_HANG' "${SCRIPT_DIR}/mock-otlp-server/main.go" \
+        || { err "the mock server has no MOCK_HANG switch"; bad=1; }
+
+    # every `$` in the compose file (outside comments) must be `docker stack
+    # deploy`'s `$$` escape, or compose interpolates it before swarm sees it
+    if sed 's/#.*//' "$COMPOSE_FILE" | sed 's/\$\$//g' | grep -q '\$'; then
+        err "$COMPOSE_FILE has a \$ that is not written \$\$"
+        bad=1
     fi
-    if verdict 100 180 120 64 > /dev/null; then
-        err "verdict of growth beyond the threshold must be LEAK"; exit 2
-    else
-        log "selftest: growth beyond threshold -> LEAK (exit 1) ok"
+    if sed 's/#.*//' "$COMPOSE_FILE" | grep -qE '^\s*ports:'; then
+        err "$COMPOSE_FILE publishes a port (the routing mesh binds every interface)"
+        bad=1
     fi
-    if verdict 100 120 90 64 > /dev/null; then
-        log "selftest: growth within threshold -> NO-LEAK (exit 0) ok"
-    else
-        err "verdict of growth within the threshold must be NO-LEAK"; exit 2
+
+    log 'selftest: docker stats parsing (recorded lines of a real run)'
+    # recorded from `docker stats --no-stream` on the swarm of the report:
+    # value and unit with no space between them, and the limit after " / "
+    mib="$(mem_field_to_mib '205.8MiB / 256MiB')" || { err '205.8MiB / 256MiB did not parse'; bad=1; }
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 1.0) }' \
+        || { err "205.8MiB parsed as ${mib:-} MiB (the old parser returned 0.0)"; bad=1; }
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 205.75 && v < 205.85) }' \
+        || { err "205.8MiB parsed as ${mib:-} MiB, want 205.8"; bad=1; }
+    mib="$(mem_field_to_mib '85.3MiB / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 85.25 && v < 85.35) }' || { err "85.3MiB parsed as ${mib:-}"; bad=1; }
+    mib="$(mem_field_to_mib '1.023GiB / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 1047.5 && v < 1047.6) }' || { err "1.023GiB parsed as ${mib:-}"; bad=1; }
+    mib="$(mem_field_to_mib '512KiB / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 0.49 && v < 0.51) }' || { err "512KiB parsed as ${mib:-}"; bad=1; }
+    mib="$(mem_field_to_mib '734B / 256MiB')" || bad=1
+    awk -v v="${mib:-0}" 'BEGIN { exit !(v > 0.0006 && v < 0.0008) }' || { err "734B parsed as ${mib:-}"; bad=1; }
+    if mem_field_to_mib 'garbage' >/dev/null 2>&1; then
+        err 'garbage must not parse'; bad=1
     fi
-    log "selftest: ok"
-    exit 0
+    [ "$(slot_of_name 'otlpleaktest_caddy.2.8qy2851v2pymb74r8xf141riu')" = '2' ] \
+        || { err 'slot_of_name of a recorded container name failed'; bad=1; }
+
+    log 'selftest: verdict, both sides'
+    # the leak as measured: flat 78-96 MiB with the endpoint up, 205-237 MiB
+    # during the outage (80-93% of the 256M limit); the fixed writer stays
+    # at 85-107 MiB (33-42%)
+    if growth_is_leak 78.0 205.8 64; then
+        log 'selftest: +127.8 MiB over a 78.0 MiB flat value -> LEAK ok'
+    else
+        err 'a task that grew from 78.0 to 205.8 MiB must be a leak'; bad=1
+    fi
+    if growth_is_leak 85.0 107.0 64; then
+        err 'a task that grew from 85.0 to 107.0 MiB (within 64 MiB) must not be a leak'; bad=1
+    else
+        log 'selftest: +22.0 MiB over a 85.0 MiB flat value -> no leak ok'
+    fi
+
+    log 'selftest: task rows (killed, replaced or not running)'
+    local dead
+    dead="$(printf '%s\n' \
+        'otlpleaktest_caddy.1	desired=Running	current=Running 5 minutes ago	error=' \
+        'otlpleaktest_caddy.2	desired=Running	current=Running 5 minutes ago	error=' \
+        | dead_task_rows | grep -c . || true)"
+    [ "$dead" -eq 0 ] || { err "running rows counted as dead: $dead"; bad=1; }
+    dead="$(printf '%s\n' \
+        'otlpleaktest_caddy.1	desired=Running	current=Running 5 minutes ago	error=' \
+        'otlpleaktest_caddy.1.5	desired=Running	current=Failed 40 seconds ago	error=task: non-zero exit (137)' \
+        | dead_task_rows | grep -c . || true)"
+    [ "$dead" -eq 1 ] || { err "a Failed task row was not counted (got $dead)"; bad=1; }
+
+    if [ "$bad" -eq 0 ]; then
+        log 'selftest: ok'
+        exit 0
+    fi
+    err 'selftest failed'
+    exit 2
 }
 
-if [ "${1:-}" = "selftest" ]; then
+if [ "${1:-}" = 'selftest' ]; then
     # No Docker, no trap: the selftest only checks the script itself.
     selftest
 fi
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ------------------------------------------------------------------- main
 
 main() {
-    log "checking Docker"
-    command -v docker >/dev/null 2>&1 || cannot_run "docker is not installed"
-    docker info >/dev/null 2>&1 || cannot_run "docker is not usable (docker info failed)"
-    command -v awk >/dev/null 2>&1 || cannot_run "awk is not installed"
+    log "checking Docker (stack ${STACK_NAME}, images ${CADDY_IMAGE} + ${OTLP_IMAGE} stay after the run)"
+    command -v docker >/dev/null 2>&1 || fail_run 'docker is not installed'
+    docker info >/dev/null 2>&1 || fail_run 'docker is not usable (docker info failed)'
+    command -v awk >/dev/null 2>&1 || fail_run 'awk is not installed'
 
     if ! docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null | grep -qx active; then
-        log "no active swarm: initializing one (it will be left at the end)"
-        docker swarm init >/dev/null 2>&1 || cannot_run "docker swarm init failed"
+        log 'no active swarm: initializing one (left at the end)'
+        docker swarm init >/dev/null 2>&1 || fail_run 'docker swarm init failed'
         INITIALIZED_SWARM=1
     fi
 
     if docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME"; then
-        cannot_run "a stack named ${STACK_NAME} already exists; refusing to touch it"
+        fail_run "a stack named ${STACK_NAME} already exists; refusing to touch it"
     fi
 
-    log "deploying stack ${STACK_NAME} (builds the checkout's code)"
-    docker stack deploy -c "$COMPOSE_FILE" "$STACK_NAME" >/dev/null \
-        || cannot_run "docker stack deploy failed"
+    # Build the two images from a copy of this checkout without .git:
+    # nothing in the build may need git, and `docker stack deploy` never
+    # builds. The images are reused by the next run; this script never
+    # removes them.
+    RUNROOT="$(mktemp -d "${TMPDIR:-/tmp}/otlpleaktest-run.XXXXXX")"
+    touch "${RUNROOT}/.otlpleaktest-runroot"
+    WORK="${RUNROOT}/work"
+    mkdir -p "$WORK"
+    SAMPLES_LOG="${WORK}/samples.log"
+    : > "$SAMPLES_LOG"
+    log "copying the checkout without .git to ${RUNROOT}/tree"
+    mkdir -p "${RUNROOT}/tree"
+    (cd "$REPO_ROOT" && tar -cf - --exclude='./.git' .) | (cd "${RUNROOT}/tree" && tar -xf -)
 
-    log "waiting for the caddy tasks to run"
-    deadline=$((SECONDS + 300))
-    until [ "$(docker ps -q --filter "label=com.docker.swarm.service.name=${CADDY_SERVICE}" | wc -l)" -ge 1 ]; do
-        [ "$SECONDS" -lt "$deadline" ] || cannot_run "caddy never came up"
+    log "building ${CADDY_IMAGE} (log: ${WORK}/caddy-build.log)"
+    if ! docker build -t "$CADDY_IMAGE" -f test-deployment/Dockerfile "${RUNROOT}/tree" \
+        > "${WORK}/caddy-build.log" 2>&1; then
+        tail -20 "${WORK}/caddy-build.log" >&2 || true
+        fail_run "building ${CADDY_IMAGE} failed"
+    fi
+    log "building ${OTLP_IMAGE} (log: ${WORK}/otlp-build.log)"
+    if ! docker build -t "$OTLP_IMAGE" "${RUNROOT}/tree/test-deployment/mock-otlp-server" \
+        > "${WORK}/otlp-build.log" 2>&1; then
+        tail -20 "${WORK}/otlp-build.log" >&2 || true
+        fail_run "building ${OTLP_IMAGE} failed"
+    fi
+
+    log "deploying stack ${STACK_NAME} from the copy (never from .git)"
+    docker stack deploy -c "${RUNROOT}/tree/test-deployment/docker-compose.leak-test.yml" "$STACK_NAME" \
+        > "${WORK}/deploy.log" 2>&1 || { cat "${WORK}/deploy.log" >&2 || true; fail_run 'docker stack deploy failed'; }
+    DEPLOYED=1
+
+    log "waiting for ${CADDY_REPLICAS} caddy tasks to run"
+    local deadline=$((SECONDS + DEPLOY_TIMEOUT)) running
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        running="$(docker ps -q --filter "label=com.docker.swarm.service.name=${CADDY_SERVICE}" 2>/dev/null | grep -c . || true)"
+        [ "$running" -ge "$CADDY_REPLICAS" ] && break
         sleep 5
     done
+    running="$(docker ps -q --filter "label=com.docker.swarm.service.name=${CADDY_SERVICE}" 2>/dev/null | grep -c . || true)"
+    [ "$running" -ge "$CADDY_REPLICAS" ] \
+        || fail_run "fewer caddy tasks running than replicas (${running}/${CADDY_REPLICAS})"
+    wait_for_otlp_running || fail_run 'the mock OTLP server never came up'
     sleep 20 # let the replicas settle and the first exports happen
 
-    log "phase 1/3: endpoint up — waiting for a flat memory baseline under load"
-    if ! wait_for_flat "flat"; then
-        cannot_run "caddy memory never became flat with the endpoint up"
-    fi
-    local mem_flat="$FLAT_MEM"
+    log "phase 1/3: endpoint up — waiting for each caddy task's flat memory under load"
+    local start="$SECONDS" slot flat_done=0
+    while [ $((SECONDS - start)) -lt "$FLAT_TIMEOUT" ]; do
+        if take_sample 'flat' "$((SECONDS - start))"; then
+            flat_done=1
+            local all=1
+            while IFS=$'\t' read -r slot _; do
+                [ -n "$slot" ] || continue
+                slot_is_flat "$slot" || all=0
+            done < "${WORK}/sample.now"
+            [ "$all" -eq 1 ] && break
+        else
+            note_failed_sample 'flat'
+        fi
+        sleep "$SAMPLE_INTERVAL"
+    done
+    [ "$flat_done" -eq 1 ] || fail_run 'caddy memory was never sampled with the endpoint up'
+    while IFS=$'\t' read -r slot _; do
+        [ -n "$slot" ] || continue
+        slot_is_flat "$slot" || fail_run "caddy.${slot} memory never became flat with the endpoint up (within ${FLAT_TIMEOUT}s)"
+    done < "${WORK}/sample.now"
 
-    log "phase 2/3: export outage — scaling ${OTLP_SERVICE} to 0 for ${OUTAGE_DURATION}s"
-    docker service scale "${OTLP_SERVICE}=0" >/dev/null 2>&1 \
-        || cannot_run "scaling ${OTLP_SERVICE} to 0 failed"
-    local start="$SECONDS" mem_outage_end="$mem_flat" sample
+    log "phase 1/3: checking the load is high enough to show the leak (mock must see >= ${MIN_LOG_RATE} logs/s)"
+    local logs_a logs_b rate
+    logs_a="$(mock_logs_count)"
+    sleep "$LOAD_PROBE_SECONDS"
+    logs_b="$(mock_logs_count)"
+    if [ -n "$logs_a" ] && [ -n "$logs_b" ]; then
+        rate="$(awk -v a="$logs_b" -v b="$logs_a" -v s="$LOAD_PROBE_SECONDS" 'BEGIN { printf "%.0f", (a - b) / s }')"
+        log "load: the mock received ${rate} logs/s (${logs_b} - ${logs_a} over ${LOAD_PROBE_SECONDS}s)"
+        awk -v r="$rate" -v m="$MIN_LOG_RATE" 'BEGIN { exit !(r >= m) }' \
+            || fail_run "load too low to show the leak: ${rate} logs/s < ${MIN_LOG_RATE} logs/s (are the loader loops running?)"
+    else
+        fail_run 'could not read the mock server log count ([STATS] line missing)'
+    fi
+
+    log "phase 2/3: export outage — endpoint accepts and never answers (MOCK_HANG=1) for ${OUTAGE_DURATION}s"
+    local otlp_task_before
+    otlp_task_before="$(docker service ps "$OTLP_SERVICE" --format '{{.ID}}' 2>/dev/null | head -1 || true)"
+    docker service update --env-add MOCK_HANG=1 "$OTLP_SERVICE" >/dev/null 2>&1 \
+        || fail_run "docker service update --env-add MOCK_HANG=1 failed"
+    wait_otlp_task_new "$otlp_task_before" \
+        || fail_run 'the mock OTLP server never converged with MOCK_HANG=1'
+    docker service logs --tail 3 "$OTLP_SERVICE" 2>/dev/null | grep -F 'MOCK_HANG=1' >/dev/null \
+        && log 'outage confirmed by the mock log (MOCK_HANG=1)' \
+        || log 'note: no MOCK_HANG startup line in the mock log yet (continuing)'
+
+    start="$SECONDS"
+    FAILED_THIS_PHASE=0
     while [ $((SECONDS - start)) -lt "$OUTAGE_DURATION" ]; do
         sleep "$OUTAGE_SAMPLE_INTERVAL"
-        sample="$(mem_of_service "$CADDY_SERVICE")" || sample="$mem_outage_end"
-        mem_outage_end="$sample"
-        log "sample: $(date +%H:%M:%S) outage caddy=${sample}MiB"
+        if take_sample 'outage' "$((SECONDS - start))"; then
+            while IFS=$'\t' read -r slot mib; do
+                [ -n "$slot" ] || continue
+                update_max "$slot" "$mib"
+            done < "${WORK}/sample.now"
+        else
+            note_failed_sample 'outage'
+        fi
     done
 
-    log "phase 3/3: endpoint back"
-    docker service scale "${OTLP_SERVICE}=1" >/dev/null 2>&1 \
-        || cannot_run "scaling ${OTLP_SERVICE} back to 1 failed"
+    log 'phase 3/3: endpoint back (MOCK_HANG removed; the service restarts)'
+    otlp_task_before="$(docker service ps "$OTLP_SERVICE" --format '{{.ID}}' 2>/dev/null | head -1 || true)"
+    docker service update --env-rm MOCK_HANG "$OTLP_SERVICE" >/dev/null 2>&1 \
+        || fail_run 'docker service update --env-rm MOCK_HANG failed'
+    wait_otlp_task_new "$otlp_task_before" \
+        || fail_run 'the mock OTLP server never converged without MOCK_HANG'
     sleep "$RECOVERY_WAIT"
-    local mem_final
-    mem_final="$(mem_of_service "$CADDY_SERVICE")" || cannot_run "sampling caddy memory failed"
+    FAILED_THIS_PHASE=0
+    take_sample 'final' "$RECOVERY_WAIT" \
+        || fail_run 'the last measurement (after the endpoint returned) could not be taken'
 
-    local restarts
-    restarts="$(docker service ps "$CADDY_SERVICE" --format '{{.CurrentState}}' 2>/dev/null | grep -c '^Running' || true)"
+    # ------------------------------------------------------------ verdict
+    local dead_rows reasons='' rc=0 growth slot flat peak
+    dead_rows="$(caddy_task_rows | dead_task_rows | grep -c . || true)"
+    if [ "$dead_rows" -gt 0 ]; then
+        reasons="a caddy task was killed, replaced or is not running at the end (${dead_rows} task row(s) not Running; see the task rows above); "
+    fi
+    for f in "${WORK}"/hist.flat.*; do
+        [ -e "$f" ] || continue
+        slot="${f##*.}"
+        flat="$(tail -1 "$f")"
+        peak="$flat"
+        [ -s "${WORK}/outagemax.$slot" ] && peak="$(tail -1 "${WORK}/outagemax.$slot")"
+        if growth_is_leak "$flat" "$peak" "$LEAK_THRESHOLD_MIB"; then
+            growth="$(awk -v a="$peak" -v b="$flat" 'BEGIN { printf "%.1f", a - b }')"
+            reasons="${reasons}caddy.${slot} grew ${growth} MiB during the outage (flat=${flat} MiB, peak=${peak} MiB) beyond the ${LEAK_THRESHOLD_MIB} MiB threshold; "
+        fi
+    done
 
-    local rc=0
-    verdict "$mem_flat" "$mem_outage_end" "$mem_final" "$LEAK_THRESHOLD_MIB" || rc=$?
-    printf 'LEAK-NUMBERS: memFlatMiB=%s memOutageEndMiB=%s memFinalMiB=%s thresholdMiB=%s runningTaskRows=%s\n' \
-        "$mem_flat" "$mem_outage_end" "$mem_final" "$LEAK_THRESHOLD_MIB" "$restarts"
+    diagnostics
+    local final_out=''
+    for f in "${WORK}"/hist.flat.*; do
+        [ -e "$f" ] || continue
+        slot="${f##*.}"
+        final_out="${final_out}caddy.${slot} final=$(tail -1 "${WORK}/hist.final.${slot}" 2>/dev/null || echo unknown)MiB, "
+    done
+    if [ -n "$reasons" ]; then
+        rc=1
+        printf 'RESULT: LEAK exit=1 — %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsReceived=%s\n' \
+            "$reasons" "$(numbers_so_far)" "$dead_rows" "$FAILED_THIS_PHASE" "$(mock_logs_count || echo unknown)"
+    else
+        printf 'RESULT: NO-LEAK exit=0 — caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsReceived=%s\n' \
+            "$(numbers_so_far)" "${final_out}" "$dead_rows" "$FAILED_THIS_PHASE" "$(mock_logs_count || echo unknown)"
+    fi
     exit "$rc"
+}
+
+# wait_for_otlp_running — the mock OTLP service's newest task is Running.
+wait_for_otlp_running() {
+    local deadline=$((SECONDS + 120)) row cur
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        row="$(docker service ps "$OTLP_SERVICE" --format '{{.CurrentState}}' 2>/dev/null | head -1 || true)"
+        case "$row" in
+            Running*) return 0 ;;
+        esac
+        sleep 3
+    done
+    return 1
+}
+
+# wait_otlp_task_new <old-task-id> — the service's newest task is a new one
+# and it is Running (a `docker service update` restarts the task; about 15 s
+# until it has converged).
+wait_otlp_task_new() {
+    local old="$1" deadline=$((SECONDS + OTLP_CONVERGE_TIMEOUT)) row top cur
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        row="$(docker service ps "$OTLP_SERVICE" --format '{{.ID}} {{.CurrentState}}' 2>/dev/null | head -1 || true)"
+        top="${row%% *}"
+        cur="${row#* }"
+        if [ -n "$top" ] && [ "$top" != "$old" ] && [ "${cur#Running}" != "$cur" ]; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
 }
 
 main

@@ -37,6 +37,16 @@ type MockOTLPServer struct {
 }
 
 func (s *MockOTLPServer) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	// Controlled outage for leak-test.sh: with MOCK_HANG=1 the server
+	// accepts the connection and never answers, so every export attempt
+	// runs into the writer's timeout instead of failing at once (leak-test.sh
+	// switches this on and off with `docker service update --env-add/--env-rm`).
+	// Deliberately before the counting: a hanging endpoint receives nothing.
+	if os.Getenv("MOCK_HANG") == "1" {
+		<-ctx.Done()
+		return nil, status.Error(codes.Unavailable, "hang")
+	}
+
 	s.requestCount.Add(1)
 	s.lastRequestTime.Store(time.Now().Unix())
 
@@ -201,6 +211,9 @@ func main() {
 
 	log.Println("[OTLP] Mock OTLP server listening on :4317")
 	log.Println("[OTLP] Ready to receive logs")
+	if os.Getenv("MOCK_HANG") == "1" {
+		log.Println("[OTLP] MOCK_HANG=1: accepting connections and never answering")
+	}
 
 	if err := grpcServer.Serve(listener); err != nil {
 		log.Fatalf("Failed to serve: %v", err)

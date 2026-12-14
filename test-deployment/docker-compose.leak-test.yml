@@ -2,20 +2,29 @@ version: '3.8'
 
 # Stack for leak-test.sh only. Own names and image tags throughout so it can
 # never touch another stack's services, images or volumes: stack name is
-# otlpleaktest (set by leak-test.sh), the images are built as *-leak:test,
-# and the network is scoped to this stack.
+# otlpleaktest (set by leak-test.sh), the images are built by leak-test.sh as
+# *-leak:test (docker stack deploy never builds), and the network is scoped
+# to this stack. No service publishes a port: the swarm routing mesh would
+# publish it on every interface of the host.
 #
 # The caddy service mounts the real test-deployment/Caddyfile (endpoint
-# otlp-server:4317) and runs 2 replicas with the 256M limit the report used.
+# otlp-server:4317) and runs 2 replicas with the 256M limit and the restart
+# policy of the reference stack (docker-compose.yml).
+#
+# The outage is not in this file: leak-test.sh switches it on and off with
+# `docker service update --env-add MOCK_HANG=1` / `--env-rm MOCK_HANG` on
+# otlp-server, so the endpoint accepts the connection and never answers
+# (every export attempt runs into the writer's timeout) instead of refusing
+# it. A refused connection only holds what arrives during one retry cycle
+# and cannot show the leak.
 
 services:
   otlp-server:
-    build: ./mock-otlp-server
     image: mock-otlp-server-leak:test
     environment:
-      # leak-test.sh drives the outage itself by scaling this service;
-      # the mock's built-in failure scenarios (random failures, outage
-      # cycling from t+30s) must stay out of the way.
+      # leak-test.sh drives the outage itself (MOCK_HANG via service
+      # update); the mock's built-in failure scenarios (random failures,
+      # outage cycling from t+30s) must stay out of the way.
       - MOCK_DISABLE_SCENARIOS=1
     networks:
       - otlp-leak-net
@@ -30,9 +39,6 @@ services:
           memory: 384M
 
   caddy:
-    build:
-      context: ..
-      dockerfile: test-deployment/Dockerfile
     image: caddy-otlp-leak:test
     configs:
       - source: caddyfile
@@ -53,13 +59,15 @@ services:
     depends_on:
       - otlp-server
 
-  # Steady request load: 4 tight wget loops against /test/*, whose access
-  # log entries are what the OTLP writer exports.
+  # Steady request load from inside the stack: 32 tight wget loops against
+  # /test/*, whose access log entries are what the OTLP writer exports.
+  # A `$` written for the shell inside a compose command must be `$$`, or
+  # compose interpolates it before swarm ever sees the file.
   loader:
     image: alpine:latest
     command: >
-      sh -c 'load() { while :; do wget -q -O /dev/null "http://caddy:80/test/leak?w=$1&n=$$RANDOM$$RANDOM" || true; done; };
-      load 1 & load 2 & load 3 & load 4 & wait'
+      sh -c 'load() { while :; do wget -q -O /dev/null "http://caddy:80/test/leak?w=$$1&n=$$RANDOM$$RANDOM" || true; done; };
+      i=0; while [ $$i -lt 32 ]; do load $$i & i=$$((i+1)); done; wait'
     networks:
       - otlp-leak-net
     deploy:
@@ -68,7 +76,7 @@ services:
         condition: any
       resources:
         limits:
-          cpus: '0.5'
+          cpus: '2'
           memory: 64M
     depends_on:
       - caddy
