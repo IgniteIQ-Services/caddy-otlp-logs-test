@@ -148,40 +148,45 @@ func main() {
 		}
 	}()
 
-	// Simulate various failure scenarios
-	go func() {
-		time.Sleep(30 * time.Second)
-		log.Println("[TEST] Starting failure scenario testing...")
+	// Simulate various failure scenarios, unless a harness drives the
+	// endpoint itself (leak-test.sh scales this service to inject its
+	// outage; the built-in scenarios would blur its measurements).
+	if os.Getenv("MOCK_DISABLE_SCENARIOS") != "1" {
+		// Simulate various failure scenarios
+		go func() {
+			time.Sleep(30 * time.Second)
+			log.Println("[TEST] Starting failure scenario testing...")
 
-		// Scenario 1: Random failures (10% failure rate)
-		log.Println("[TEST] Scenario 1: 10% random failures for 30s")
-		server.SetFailureRate(0.1)
-		time.Sleep(30 * time.Second)
-		server.SetFailureRate(0.0)
+			// Scenario 1: Random failures (10% failure rate)
+			log.Println("[TEST] Scenario 1: 10% random failures for 30s")
+			server.SetFailureRate(0.1)
+			time.Sleep(30 * time.Second)
+			server.SetFailureRate(0.0)
 
-		// Scenario 2: High latency
-		log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
-		server.SetResponseDelay(500 * time.Millisecond)
-		time.Sleep(30 * time.Second)
-		server.SetResponseDelay(0)
+			// Scenario 2: High latency
+			log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
+			server.SetResponseDelay(500 * time.Millisecond)
+			time.Sleep(30 * time.Second)
+			server.SetResponseDelay(0)
 
-		// Scenario 3: Complete outage
-		log.Println("[TEST] Scenario 3: Complete outage for 30s")
-		server.SetOutage(true)
-		time.Sleep(30 * time.Second)
-		server.SetOutage(false)
-
-		// Scenario 4: Rapid cycling (simulates rolling updates)
-		log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
-		for i := 0; i < 12; i++ {
+			// Scenario 3: Complete outage
+			log.Println("[TEST] Scenario 3: Complete outage for 30s")
 			server.SetOutage(true)
-			time.Sleep(2 * time.Second)
+			time.Sleep(30 * time.Second)
 			server.SetOutage(false)
-			time.Sleep(3 * time.Second)
-		}
 
-		log.Println("[TEST] All failure scenarios complete - running normally")
-	}()
+			// Scenario 4: Rapid cycling (simulates rolling updates)
+			log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
+			for i := 0; i < 12; i++ {
+				server.SetOutage(true)
+				time.Sleep(2 * time.Second)
+				server.SetOutage(false)
+				time.Sleep(3 * time.Second)
+			}
+
+			log.Println("[TEST] All failure scenarios complete - running normally")
+		}()
+	}
 
 	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
