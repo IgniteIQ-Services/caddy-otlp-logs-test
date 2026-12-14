@@ -9,9 +9,14 @@
 //
 // The tests only use configuration knobs that exist in the public
 // OTLPWriter/Caddyfile surface; knobs introduced by the fix
-// (max_batch_bytes, shutdown_timeout) are set through UnmarshalCaddyfile,
-// so the whole suite compiles against the pre-fix code and fails there for
-// the root causes (parse rejection or behaviour), then goes green on the fix.
+// (max_batch_bytes, shutdown_timeout) are set through UnmarshalCaddyfile
+// strings and asserted through behaviour (TestBatchQueueIsByteBounded,
+// TestByteCapDropMixedSizesRecoveredFromWAL, TestCloseIsBoundedAndIdempotent)
+// - no test references a struct field, method, constant or package symbol
+// added by the fix, so the whole suite compiles against the pre-fix commit
+// (verified identifier-by-identifier in evidence/static/base-compile-audit.txt)
+// and fails there for the root causes (parse rejection or behaviour), then
+// goes green on the fix.
 package otlplogs
 
 import (
@@ -53,13 +58,14 @@ import (
 // flipped at runtime: gate (block all exports), delay, fail-first-N.
 type leakCollector struct {
 	collectorlogspb.UnimplementedLogsServiceServer
-	records    atomic.Int64
-	requests   atomic.Int64
-	failFirstN atomic.Int64
-	delayMS    atomic.Int64
-	gate       atomic.Bool
-	gateOpen   atomic.Bool
-	gateCh     chan struct{}
+	records        atomic.Int64
+	requests       atomic.Int64
+	failFirstN     atomic.Int64
+	delayMS        atomic.Int64
+	failAboveBytes atomic.Int64 // >0: fail exports containing a body larger than this
+	gate           atomic.Bool
+	gateOpen       atomic.Bool
+	gateCh         chan struct{}
 }
 
 func newLeakCollector() *leakCollector {
@@ -86,6 +92,21 @@ func (c *leakCollector) Export(ctx context.Context, req *collectorlogspb.ExportL
 	}
 	if n := c.requests.Load(); n <= c.failFirstN.Load() {
 		return nil, status.Error(grpcCodes.Unavailable, "injected failure")
+	}
+	if limit := c.failAboveBytes.Load(); limit > 0 {
+		// Fail any export containing an oversized record body, while
+		// exports of smaller records keep succeeding. Used to pin down the
+		// byte-cap drop recovery: the drain must not be able to deliver the
+		// large record before the in-memory batch flush advances the offset.
+		for _, rl := range req.ResourceLogs {
+			for _, sl := range rl.ScopeLogs {
+				for _, rec := range sl.LogRecords {
+					if rec.Body != nil && int64(len(rec.Body.GetStringValue())) > limit {
+						return nil, status.Error(grpcCodes.Unavailable, "injected failure: record body too large")
+					}
+				}
+			}
+		}
 	}
 	if d := c.delayMS.Load(); d > 0 {
 		select {
@@ -665,9 +686,70 @@ func TestBatchQueueIsByteBounded(t *testing.T) {
 	t.Logf("dropped %d records (by reason: %v) of %d", total, byReason, n)
 
 	coll.ungate()
-	if !waitForRecords(t, coll, 1, 25*time.Second) {
-		t.Fatalf("queued records were never exported after unblocking the collector (delivered %d)", coll.records.Load())
+	// Everything written must eventually be delivered: the queued prefix
+	// via the flush and every byte-capped record via the WAL drain.
+	if !waitForRecords(t, coll, n, 25*time.Second) {
+		t.Fatalf("records were not all exported after unblocking the collector: %d of %d delivered (byte-capped records must be recovered from the WAL)", coll.records.Load(), n)
 	}
+}
+
+// TestByteCapDropMixedSizesRecoveredFromWAL pins down the byte-cap drop
+// recovery with mixed record sizes: a small record A is admitted, a large
+// record B is dropped by max_batch_bytes, and a small record C that would
+// still fit must not be able to extend the flushed WAL range past B's
+// bytes - B (and C) must be recovered from the WAL, with zero silent loss.
+// The collector fails every export containing the large record during the
+// first phase so the drain cannot deliver B before the in-memory batch
+// flush advances the sent offset, which is exactly the window where a
+// dropped record used to be skipped forever.
+func TestByteCapDropMixedSizesRecoveredFromWAL(t *testing.T) {
+	reader := newTestMeterReader(t)
+	coll, addr := startLeakCollector(t)
+	coll.failAboveBytes.Store(8192) // exports containing B fail until phase 2
+
+	w := writerFromCaddyfile(t, `
+		endpoint `+addr+`
+		protocol grpc
+		insecure true
+		batch_size 100
+		batch_timeout 300ms
+		timeout 500ms
+		max_retries 0
+		retry_delay 100ms
+		max_batch_size 100
+		max_batch_bytes 8192
+	`)
+	w.WALPath = filepath.Join(t.TempDir(), "wal.log")
+	wc := openLeakWriter(t, w)
+
+	// A (~150B) fits the empty batch; B (~16KB) exceeds the remaining byte
+	// budget and is dropped from the batch; C (~150B) would still fit the
+	// byte budget if the batch had not been frozen by B's rejection.
+	for _, i := range []int{0, 1, 2} {
+		size := 64
+		if i == 1 {
+			size = 16384 // B
+		}
+		_, err := wc.Write(makeLogLine(i, size))
+		require.NoError(t, err)
+	}
+
+	// Let the frozen batch flush and the drain hit the large record.
+	time.Sleep(1500 * time.Millisecond)
+
+	_, byReason := metricSumByAttr(t, reader, "otlp_logs_dropped_total", "reason")
+	if byReason["max_batch_bytes_exceeded"] < 1 {
+		t.Fatalf("the large record rejected by max_batch_bytes was not counted under reason=max_batch_bytes_exceeded (by reason: %v)", byReason)
+	}
+
+	// Phase 2: the collector accepts everything again. A, B and C must ALL
+	// be delivered - the byte-capped records from the WAL, never silently
+	// lost by the sent offset skipping over them.
+	coll.failAboveBytes.Store(0)
+	if !waitForRecords(t, coll, 3, 25*time.Second) {
+		t.Fatalf("byte-cap-dropped records were silently lost: %d of 3 delivered", coll.records.Load())
+	}
+	require.NoError(t, wc.Close())
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +848,15 @@ func TestDeploymentCaddyfilesParse(t *testing.T) {
 	}
 }
 
+// TestCaddyfileNewDirectivesParse drives the fix-added directives
+// (max_batch_bytes, shutdown_timeout) through the real UnmarshalCaddyfile
+// + Provision path. The new knobs are asserted through behaviour (the byte
+// cap in TestBatchQueueIsByteBounded and
+// TestByteCapDropMixedSizesRecoveredFromWAL, the shutdown budget in
+// TestCloseIsBoundedAndIdempotent), not through their struct fields:
+// referencing fix-added fields here would break compilation against the
+// pre-fix commit, which this suite must stay compatible with. Fields that
+// already exist at the pre-fix commit are asserted directly.
 func TestCaddyfileNewDirectivesParse(t *testing.T) {
 	w := writerFromCaddyfile(t, `
 		endpoint 127.0.0.1:4317
@@ -781,9 +872,33 @@ func TestCaddyfileNewDirectivesParse(t *testing.T) {
 		shutdown_timeout 2s
 	`)
 	require.NoError(t, w.Provision(caddy.Context{}))
-	assert.Equal(t, int64(8388608), w.MaxBatchBytes)
-	assert.Equal(t, caddy.Duration(2*time.Second), w.ShutdownTimeout)
 	assert.Equal(t, int64(52428800), w.MaxWALSize)
 	assert.Equal(t, 5000, w.MaxBatchSize)
 	assert.Equal(t, caddy.Duration(250*time.Millisecond), w.RetryDelay)
+}
+
+// TestCaddyfileNewDirectiveValuesRejected checks the fix-added directives
+// reject invalid values with UnmarshalCaddyfile errors. Like the rest of
+// the suite it references only the pre-fix API surface (new(OTLPWriter) +
+// UnmarshalCaddyfile), so it compiles at the pre-fix commit, where every
+// case is red because the whole directive is rejected as unrecognized.
+func TestCaddyfileNewDirectiveValuesRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{"max_batch_bytes zero", "max_batch_bytes 0", "max_batch_bytes must be > 0"},
+		{"max_batch_bytes negative", "max_batch_bytes -1", "max_batch_bytes must be > 0"},
+		{"max_batch_bytes not a number", "max_batch_bytes eight", "invalid max_batch_bytes"},
+		{"shutdown_timeout zero", "shutdown_timeout 0s", "shutdown_timeout must be > 0"},
+		{"shutdown_timeout not a duration", "shutdown_timeout soon", "invalid shutdown_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := new(OTLPWriter)
+			err := w.UnmarshalCaddyfile(caddyfile.NewTestDispenser("otlp {\n\t" + tc.block + "\n}"))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+		})
+	}
 }

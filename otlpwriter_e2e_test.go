@@ -78,6 +78,11 @@ func buildMockServer(t *testing.T) string {
 	return mockBinPath
 }
 
+// freeLocalAddr returns a free 127.0.0.1:0 address for the mock server
+// subprocess to bind. There is an inherent (accepted) TOCTOU between
+// closing the probe listener and the subprocess binding the address; a
+// collision surfaces as a fast, clear failure in waitTCP below ("mock
+// server did not come up") rather than as a flake elsewhere.
 func freeLocalAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -137,6 +142,10 @@ func startMockServer(t *testing.T) *mockServerProcess {
 	p := &mockServerProcess{cmd: cmd, grpcAddr: grpcAddr, controlURL: "http://" + controlAddr}
 	waitTCP(t, controlAddr, 10*time.Second)
 	waitTCP(t, grpcAddr, 10*time.Second)
+	// Let the server's startup goroutines (and the waitTCP dial goroutines)
+	// settle before callers take goroutine/heap baselines for the
+	// stay-flat assertions.
+	time.Sleep(100 * time.Millisecond)
 	return p
 }
 
