@@ -263,7 +263,22 @@ func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
 	server, addr := createMockOTLPServer(t, h)
 	t.Cleanup(server.Stop)
 
-	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), nil)
+	// Disable the count bound and write ~4.6 KiB entries: the report is
+	// about memory growing with the log rate and the size of the entries,
+	// and a count bound only caps memory for entries of one size. With the
+	// count bound out of the way, only a byte bound can keep the heap flat
+	// however big the entries are.
+	prevPad := leakEntryPad
+	leakEntryPad = strings.Repeat("y", 4096)
+	t.Cleanup(func() { leakEntryPad = prevPad })
+	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), func(w *OTLPWriter) {
+		w.MaxBatchSize = 1 << 30
+		// One long retry sleep: no retry cycle may run out and release its
+		// batch mid-write, so what is on the heap is purely what the
+		// writer retains, not where the retry timer happens to fall.
+		w.MaxRetries = 1
+		w.RetryDelay = caddy.Duration(10 * time.Second)
+	})
 	wr, err := w.OpenWriter()
 	require.NoError(t, err)
 
@@ -306,11 +321,12 @@ func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
 	p90 := sorted[len(sorted)*9/10]
 	t.Logf("memory during outage: written=%d heapSamples=%d heapFirst=%.1f MiB heapMedian=%.1f MiB heapP90=%.1f MiB heapPeak=%.1f MiB heapLast=%.1f MiB",
 		written.Load(), len(samples), samples[0], median, p90, sorted[len(sorted)-1], samples[len(samples)-1])
-	// The median, not the peak: building a 4 MiB export request is a live
-	// transient that can overlap the retention peak, but it passes, while
-	// the leak it must catch is sustained growth.
-	if median > 48 {
-		t.Errorf("median live heap %.1f MiB with the endpoint down; the retention bound must keep these records under 48 MiB", median)
+	// Without a byte bound every record written during the outage stays on
+	// the heap (12000 of these entries retain ~97 MiB by the end); with
+	// it, the peak stays around half of that: the 32 MiB bound plus the
+	// baseline and the transient of one export request being built.
+	if peak := sorted[len(sorted)-1]; peak > 72 {
+		t.Errorf("live heap peaked at %.1f MiB with the endpoint down; the retention bound must keep these records well under that", peak)
 	}
 }
 
