@@ -277,6 +277,10 @@ func TestWALReplaySkipsUndecodableLinesCountedOnce(t *testing.T) {
 		total, unique, _, _ := h.stats()
 		return total >= 2 && unique >= 2
 	}, "the decodable WAL lines were not replayed")
+	// The endpoint counts a request before it answers it: wait for the
+	// writer's own counter, or Close cancels the last in-flight answer and
+	// re-exports its chunk (at-least-once).
+	waitForWriterExported(t, reader, 2)
 	require.NoError(t, wr.Close())
 
 	os.Stderr = realStderr
@@ -337,6 +341,7 @@ func TestWALReplayToleratesLineLongerThan64KiB(t *testing.T) {
 // the retention bound must stream through the bounded batch instead of
 // holding the whole WAL in memory.
 func TestWALReplayStreamsThroughBoundedMemory(t *testing.T) {
+	reader := newManualMetricReader(t)
 	h := &slowLeakHandler{leakOTLPHandler: newLeakHandler(endpointAnswers), delay: 20 * time.Millisecond}
 	_, addr := createSlowLeakServer(t, h)
 	walPath := filepath.Join(t.TempDir(), "wal")
@@ -373,6 +378,10 @@ func TestWALReplayStreamsThroughBoundedMemory(t *testing.T) {
 		total, _, _, _ := h.stats()
 		return total >= count
 	}, "the large WAL was never fully replayed")
+	// The endpoint counts a request before it answers it: wait for the
+	// writer's own counter, or Close cancels the last in-flight answer and
+	// re-exports its chunk (at-least-once).
+	waitForWriterExported(t, reader, count)
 	require.NoError(t, wr.Close())
 	<-done
 
@@ -431,6 +440,7 @@ func TestCloseDuringWALReplayReturnsPromptly(t *testing.T) {
 // exported twice, and every record of the WAL and of the new entries must be
 // exported exactly once.
 func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
+	reader := newManualMetricReader(t)
 	// A short answer delay: with the count bound below the totals (see
 	// MaxBatchSize below), nothing pins the replay at a full batch any more,
 	// so the replay streams the whole file in a few hundred milliseconds -
@@ -494,6 +504,10 @@ func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
 		total, unique, _, _ := h.stats()
 		return total == walCount+fresh && unique == walCount+fresh
 	}, "the WAL and the concurrent entries were not all exported exactly once")
+	// The endpoint counts a request before it answers it: wait for the
+	// writer's own counter, or Close cancels the last in-flight answer and
+	// re-exports its chunk (at-least-once).
+	waitForWriterExported(t, reader, walCount+fresh)
 	require.NoError(t, wr.Close())
 
 	total, unique, dupes, _ := h.stats()

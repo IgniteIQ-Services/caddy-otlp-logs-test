@@ -225,6 +225,10 @@ func TestOTLPWriter_ChunkRetrySendsConfirmedChunksOnce(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	// The endpoint counts a request before it answers it: wait for the
+	// writer's own counter, or Close cancels the last in-flight answer and
+	// re-exports its chunk (at-least-once).
+	waitForWriterExported(t, reader, smallsBefore+smallsAfter)
 	require.NoError(t, wr.Close())
 	_, unique, dupes, maxReq := h.stats()
 	require.Zero(t, dupes, "a chunk the endpoint confirmed must never be sent again")
@@ -300,6 +304,7 @@ func TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks(t *testing.T) {
 // re-held (count and estimated bytes), and once the endpoint answers each of
 // them is exported once and nothing else is.
 func TestOTLPWriter_RetriedOutBatchReholdsOnlyUnsentRecords(t *testing.T) {
+	reader := newManualMetricReader(t)
 	h := &firstCallOnlyHandler{leakOTLPHandler: newLeakHandler(endpointAnswers)}
 	h.fail.Store(true)
 	_, addr := createChunkServer(t, h)
@@ -359,6 +364,10 @@ func TestOTLPWriter_RetriedOutBatchReholdsOnlyUnsentRecords(t *testing.T) {
 		exported, unique, _, _ := h.stats()
 		return exported == total && unique == total
 	}, "the re-held records were never exported")
+	// The endpoint counts a request before it answers it: wait for the
+	// writer's own counter, or Close cancels the last in-flight answer and
+	// re-exports its chunk (at-least-once).
+	waitForWriterExported(t, reader, total)
 	require.NoError(t, wr.Close())
 
 	exported, unique, dupes, _ := h.stats()
