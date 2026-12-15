@@ -155,6 +155,10 @@ func TestSwarmLeakScriptInvariants(t *testing.T) {
 	require.Contains(t, script, "trap cleanup EXIT", "the script must clean up on every exit path")
 	require.Contains(t, script, "LOAD_PROBE_ATTEMPTS",
 		"the load gate must probe more than once before failing the run: a [STATS] reading can be 10 s old, and one unlucky pair of readings reads about half the true rate")
+	require.Contains(t, script, "NR == w",
+		"the flat gate must demand a full FLAT_WINDOW of samples: with NR >= 1 the first sample alone declared the memory flat and the window never operated")
+	require.NotContains(t, script, "NR >= 1",
+		"the flat gate must not accept fewer than FLAT_WINDOW samples")
 }
 
 // scriptLogicalLines: the script with backslash-continued commands joined
@@ -257,6 +261,8 @@ func TestSwarmLeakScriptSelftest(t *testing.T) {
 	out, err = selftest.CombinedOutput()
 	require.NoError(t, err, "./leak-test.sh selftest failed: %s", out)
 	require.Contains(t, string(out), "selftest: ok")
+	require.Contains(t, string(out), "selftest: the flat gate",
+		"the selftest must exercise the flat gate (a rising slot is not flat, a full window within the tolerance is)")
 }
 
 // TestSwarmLeakScriptServiceLogsReadStderr: `docker service logs` writes a

@@ -169,10 +169,10 @@ update_outage_peaks() {
 slot_is_flat() { # <slot> — last FLAT_WINDOW samples within FLAT_TOLERANCE_MIB
     local f="${WORK}/hist.flat.$1"
     [ -s "$f" ] || return 1
-    tail -"$FLAT_WINDOW" "$f" | awk -v t="$FLAT_TOLERANCE_MIB" '
+    tail -"$FLAT_WINDOW" "$f" | awk -v t="$FLAT_TOLERANCE_MIB" -v w="$FLAT_WINDOW" '
         NR == 1 { min = $1; max = $1 }
         { if ($1 < min) min = $1; if ($1 > max) max = $1 }
-        END { exit !(NR >= 1 && max - min <= t) }'
+        END { exit !(NR == w && max - min <= t) }'
 }
 
 # take_sample <phase> <elapsed-s> — one docker stats pass over the running
@@ -475,6 +475,23 @@ selftest() {
     selftest_recorded_run rev 2 18.900 235.400 leak || bad=1
     selftest_recorded_run tip 1 40.690 105.000 no-leak || bad=1
     selftest_recorded_run tip 2 40.990 106.400 no-leak || bad=1
+
+    log 'selftest: the flat gate needs a full FLAT_WINDOW of samples within the tolerance'
+    local flatdir="${selftmp}/flatgate" saved_work="${WORK:-}"
+    mkdir -p "$flatdir"
+    WORK="$flatdir"
+    # a slot whose samples still rise beyond the tolerance is not flat,
+    # however many there are
+    printf '20.0\n30.0\n40.0\n50.0\n60.0\n70.0\n' > "${flatdir}/hist.flat.1"
+    if slot_is_flat 1; then err 'a slot whose samples still rise counted as flat'; bad=1; fi
+    # fewer than FLAT_WINDOW samples are not flat either: one early sample
+    # must not decide the phase on its own
+    printf '20.0\n20.1\n' > "${flatdir}/hist.flat.2"
+    if slot_is_flat 2; then err "${FLAT_WINDOW} samples are required; two counted as flat"; bad=1; fi
+    # a full window of samples all within the tolerance is flat
+    printf '20.0\n20.5\n21.0\n20.2\n20.8\n20.4\n' > "${flatdir}/hist.flat.3"
+    slot_is_flat 3 || { err 'a full window within the tolerance did not count as flat'; bad=1; }
+    WORK="$saved_work"
     rm -rf "${selftmp:?}"
 
     log 'selftest: verdict, both sides (the recorded runs above judge it)'
