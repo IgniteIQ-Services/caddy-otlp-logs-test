@@ -219,7 +219,10 @@ caddy_task_rows() {
 }
 
 mock_logs_count() { # logs the mock received, from its latest [STATS] line
-    docker service logs --tail 6 "$OTLP_SERVICE" 2>/dev/null \
+    # 2>&1: a container's stderr lines arrive on the command's own stderr
+    # (the mock's [OTLP] lines are log.Println); dropping that stream loses
+    # them before the grep.
+    docker service logs --tail 6 "$OTLP_SERVICE" 2>&1 \
         | grep -o 'Logs: [0-9]*' | tail -1 | grep -o '[0-9]*$' || true
 }
 
@@ -231,7 +234,9 @@ mock_logs_count() { # logs the mock received, from its latest [STATS] line
 # [STATS] tickers) stay in the log. Filter on the task id the service ps
 # listing gave.
 otlp_task_logs() {
-    docker service logs --tail "${2:-20}" "$OTLP_SERVICE" 2>/dev/null | grep -F "$1" || true
+    # 2>&1, for the same reason as mock_logs_count: the MOCK_HANG=1 startup
+    # line the outage is confirmed by is a container stderr line.
+    docker service logs --tail "${2:-20}" "$OTLP_SERVICE" 2>&1 | grep -F "$1" || true
 }
 
 # mock_logs_count_of_task <task-id> — Logs: N from that task's latest
@@ -272,7 +277,9 @@ diagnostics() {
         # prints is a failure; print the count only (the last lines alone
         # read like a failed load even when the load never stopped)
         local loader_failures
-        loader_failures="$(docker service logs --since "$OUTAGE_SINCE" "$LOADER_SERVICE" 2>/dev/null \
+        # 2>&1 again: the loader's wget errors are the loader container's
+        # stderr; dropped, the count is 0 in every run.
+        loader_failures="$(docker service logs --since "$OUTAGE_SINCE" "$LOADER_SERVICE" 2>&1 \
             | grep -c -F 'wget' || true)"
         echo "loaderFailuresSinceOutage=${loader_failures} (since ${OUTAGE_SINCE})"
     fi
