@@ -7,12 +7,11 @@ package otlplogs
 // reached the endpoint, so delivering it again is at-least-once, by design.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -371,7 +370,14 @@ func TestOTLPWriter_AbandonedSendNamesUnsentRecords(t *testing.T) {
 	h.fail.Store(true)
 	_, addr := createChunkServer(t, h)
 
+	// The writer's warnings go to a sink set before OpenWriter starts its
+	// goroutines, and are read only after Close has waited for them: a swap
+	// of os.Stderr around Close races with warnf's read of it in the
+	// goroutine (still inside sendBatchWithRetry when Close returns), and a
+	// message printed before the swap would be lost to the pipe.
+	var warns bytes.Buffer
 	w := leakTestWriter(t, addr, filepath.Join(t.TempDir(), "wal"), func(w *OTLPWriter) {
+		w.warnSink = &warns
 		w.BatchSize = 100
 		w.BatchTimeout = caddy.Duration(30 * time.Second)
 		w.MaxRetries = 5
@@ -395,17 +401,12 @@ func TestOTLPWriter_AbandonedSendNamesUnsentRecords(t *testing.T) {
 	waitFor(t, 30*time.Second, func() bool { return h.net.Load() >= 2 },
 		"the partly sent batch never reached its retry delay")
 
-	// Capture the writer's stderr (its warnf) around the cancellation.
-	pipeR, pipeW, err := os.Pipe()
-	require.NoError(t, err)
-	oldStderr := os.Stderr
-	os.Stderr = pipeW
+	// Close cancels the send context; the goroutine abandons the batch and
+	// names the unsent records in the sink on its way out (wg.Wait is what
+	// orders the buffer's writes before this read).
 	closeErr := wr.Close()
-	os.Stderr = oldStderr
-	require.NoError(t, pipeW.Close())
-	logBytes, err := io.ReadAll(pipeR)
-	require.NoError(t, err)
 	require.NoError(t, closeErr)
+	logBytes := warns.Bytes()
 
 	m := regexp.MustCompile(`batch send abandoned, (\d+) records left to the WAL`).FindSubmatch(logBytes)
 	require.NotNil(t, m, "no abandonment message after the context was cancelled; stderr: %s", logBytes)

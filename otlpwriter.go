@@ -181,6 +181,11 @@ type OTLPWriter struct {
 	Debug bool `json:"debug,omitempty"`
 
 	writer *otlpWriter
+
+	// warnSink, when set, receives the writer's warnings instead of stderr.
+	// The writer's goroutines read it, so it must be set before OpenWriter
+	// starts them; a swap of os.Stderr around Close would race with warnf.
+	warnSink io.Writer
 }
 
 // otlpWriter handles the actual log writing with WAL
@@ -1446,6 +1451,10 @@ func (ow *otlpWriter) infof(format string, args ...interface{}) {
 }
 
 func (ow *otlpWriter) warnf(format string, args ...interface{}) {
+	if ow.config.warnSink != nil {
+		fmt.Fprintf(ow.config.warnSink, "[WARN OTLP] "+format+"\n", args...)
+		return
+	}
 	fmt.Fprintf(os.Stderr, "[WARN OTLP] "+format+"\n", args...)
 }
 
