@@ -77,10 +77,16 @@ const finalFlushTimeout = 2 * time.Second
 const dropWarnInterval = 10 * time.Second
 
 // recordHeapBytes estimates the heap bytes a LogRecord retains while it
-// waits for its export. It deliberately over-estimates — every string pays
-// its bytes several times over (headers, allocator size classes, the map it
-// was parsed from), each attribute its key and wrappers — so that the cap
-// above bounds the live heap measured on a run, not the WAL line size.
+// waits for its export. It counts an estimate of every string, bytes value
+// and wrapper of the record, at any depth — a Caddy access-log entry keeps
+// its bulk in nested maps (request, request.headers), which toAttributes
+// builds as KvlistValue — so that the cap above bounds what the waiting
+// records really retain. Every string pays its bytes several times over
+// (headers, allocator size classes, the map it was parsed from), each
+// attribute its key and wrappers. It is an estimate of the record's own
+// retention, not a measure of the live heap: the bound it feeds caps the
+// records, while transient parse garbage and the request being marshalled
+// ride on top of it.
 func recordHeapBytes(r *logspb.LogRecord) int {
 	total := 512 // the record itself
 	if r == nil {
@@ -89,19 +95,54 @@ func recordHeapBytes(r *logspb.LogRecord) int {
 	total += 4 * (len(r.TraceId) + len(r.SpanId) + len(r.SeverityText) + len(r.EventName))
 	if r.Body != nil {
 		total += 256 // AnyValue wrapper
-		if sv, ok := r.Body.Value.(*commonpb.AnyValue_StringValue); ok {
-			total += 4*len(sv.StringValue) + 64
-		}
+		total += anyValueContentHeapBytes(r.Body)
 	}
 	for _, kv := range r.Attributes {
 		total += 384 + 4*len(kv.Key) // KeyValue + AnyValue wrappers
 		if kv.Value != nil {
-			if sv, ok := kv.Value.Value.(*commonpb.AnyValue_StringValue); ok {
-				total += 4*len(sv.StringValue) + 64
-			}
+			total += anyValueContentHeapBytes(kv.Value)
 		}
 	}
 	return total
+}
+
+// anyValueContentHeapBytes estimates what one attribute value retains
+// besides its AnyValue wrapper: every string and bytes value pays its bytes
+// several times over; a KvlistValue pays per nested KeyValue by the same
+// rule as a top-level attribute; an ArrayValue pays per element like a
+// top-level value plus the element's wrapper.
+func anyValueContentHeapBytes(v *commonpb.AnyValue) int {
+	switch value := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return 4*len(value.StringValue) + 64
+	case *commonpb.AnyValue_BytesValue:
+		return 4*len(value.BytesValue) + 64
+	case *commonpb.AnyValue_KvlistValue:
+		if value.KvlistValue == nil {
+			return 0
+		}
+		total := 0
+		for _, kv := range value.KvlistValue.Values {
+			total += 384 + 4*len(kv.Key) // KeyValue + AnyValue wrappers
+			if kv.Value != nil {
+				total += anyValueContentHeapBytes(kv.Value)
+			}
+		}
+		return total
+	case *commonpb.AnyValue_ArrayValue:
+		if value.ArrayValue == nil {
+			return 0
+		}
+		total := 0
+		for _, el := range value.ArrayValue.Values {
+			total += 256 // element AnyValue wrapper
+			if el != nil {
+				total += anyValueContentHeapBytes(el)
+			}
+		}
+		return total
+	}
+	return 0
 }
 
 // OTLPWriter is an OTLP writer with WAL support for reliability
