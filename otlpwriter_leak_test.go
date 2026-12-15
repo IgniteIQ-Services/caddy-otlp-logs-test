@@ -387,7 +387,7 @@ func TestOTLPWriter_RequestSizeBoundedAndExactlyOnce(t *testing.T) {
 	t.Logf("exported=%d unique=%d dupes=%d dropped=%d maxReqBytes=%d", exported, unique, dupes, dropped, maxReq)
 	require.EqualValues(t, total-dropped, exported, "exported must equal written minus dropped")
 	require.EqualValues(t, exported, unique, "every exported record must be distinct")
-	require.Zero(t, dupes, "no record may be exported twice")
+	require.Zero(t, dupes, "no record may be exported twice: a chunk the endpoint confirmed is never sent again (a chunk whose call failed without an answer may be, which is at-least-once and not counted here because this test's endpoint always answers)")
 	if maxReq > testMaxExportRequestBytes {
 		t.Errorf("largest export request was %d bytes; want at most %d", maxReq, testMaxExportRequestBytes)
 	}
