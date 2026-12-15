@@ -199,6 +199,41 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) 
 	}
 }
 
+// waitForForward is waitFor for a condition whose inputs only move forward
+// (counters), on machines whose speed is not known: the run gets whatever
+// time it needs while it keeps making progress - every advance of progress
+// pushes the deadline one stallWindow further - and fails once nothing has
+// moved for stallWindow, or after maxOverall whatever happened. A fixed
+// budget cannot serve both ends here: the 12000 one-millisecond writes of
+// the outage tests need about 12 s on an idle machine, and the race
+// detector on busy CPUs makes them many times slower (a load of 8 busy
+// loops on 12 CPUs had them past a fixed 60 s in four runs of four), so a
+// budget that holds there makes the test uselessly slow when something is
+// really wrong. msg receives how long the run lasted and is reported at
+// the deadline, so it can say what was not met.
+func waitForForward(t *testing.T, stallWindow, maxOverall time.Duration, progress func() int64, cond func() bool, msg func(elapsed time.Duration) string) {
+	t.Helper()
+	start := time.Now()
+	hard := start.Add(maxOverall)
+	deadline := start.Add(stallWindow)
+	if deadline.After(hard) {
+		deadline = hard
+	}
+	last := progress()
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal(msg(time.Since(start)))
+		}
+		time.Sleep(50 * time.Millisecond)
+		if p := progress(); p != last {
+			last = p
+			if next := time.Now().Add(stallWindow); !next.After(hard) {
+				deadline = next
+			}
+		}
+	}
+}
+
 // writeFrom spawns 4 goroutines that write unique entries until written reaches target.
 func writeFrom(wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, perWriteSleep time.Duration) (stop func(), wait func()) {
 	var wg sync.WaitGroup
@@ -306,8 +341,11 @@ func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
-	waitFor(t, 120*time.Second, func() bool { return written.Load() >= target },
-		"writes did not reach 12000 in time")
+	waitForForward(t, 60*time.Second, 5*time.Minute, written.Load,
+		func() bool { return written.Load() >= target },
+		func(elapsed time.Duration) string {
+			return fmt.Sprintf("writes did not reach %d: %d were done after %s with no write landing for the last 60 s (an idle machine needs about 12 s for them)", target, written.Load(), elapsed)
+		})
 	stop()
 	wait()
 	close(sampleDone)
@@ -358,29 +396,36 @@ func TestOTLPWriter_RequestSizeBoundedAndExactlyOnce(t *testing.T) {
 	stop, wait := writeFrom(wr, total, &written, time.Millisecond)
 
 	// Bring the endpoint back only after the first export attempt failed:
-	// the outage phase must retain, not export.
-	waitFor(t, 60*time.Second, func() bool { return h.calls.Load() >= 1 && written.Load() >= total },
-		"no export attempt was made before the writes finished")
+	// the outage phase must retain, not export. The budget follows the run
+	// (waitForForward): under load the writes keep landing, each pushing the
+	// deadline ahead, and the message names how far the writes came and how
+	// many export attempts were seen.
+	waitForForward(t, 60*time.Second, 5*time.Minute, written.Load,
+		func() bool { return h.calls.Load() >= 1 && written.Load() >= total },
+		func(elapsed time.Duration) string {
+			return fmt.Sprintf("the outage phase never finished: %d of %d writes were done and %d export attempt(s) were seen after %s with no write landing for the last 60 s (an idle machine needs about 12 s for the writes)",
+				written.Load(), total, h.calls.Load(), elapsed)
+		})
 	h.mode.Store(endpointAnswers)
 	stop()
 	wait()
 
 	// Retried-out batches are re-held, not released, so once the endpoint
-	// answers every record that was taken must go out exactly once.
-	deadline := time.Now().Add(120 * time.Second)
-	for {
-		exported, unique, _, _ := h.stats()
-		taken := int64(total) - readDroppedTotal(t, reader)
-		if int64(exported) == taken && int64(unique) == taken {
-			break
-		}
-		if time.Now().After(deadline) {
+	// answers every record that was taken must go out exactly once. The
+	// budget follows the exports the same way (waitForForward): under load
+	// the flush of the retained records takes many times its idle time too.
+	exportedNow := func() int64 { exported, _, _, _ := h.stats(); return int64(exported) }
+	waitForForward(t, 60*time.Second, 5*time.Minute, exportedNow,
+		func() bool {
+			exported, unique, _, _ := h.stats()
+			taken := int64(total) - readDroppedTotal(t, reader)
+			return int64(exported) == taken && int64(unique) == taken
+		},
+		func(elapsed time.Duration) string {
 			exported, unique, dupes, maxReq := h.stats()
-			t.Fatalf("records taken were not all exported exactly once: exported=%d unique=%d dupes=%d dropped=%d maxReqBytes=%d",
-				exported, unique, dupes, readDroppedTotal(t, reader), maxReq)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+			return fmt.Sprintf("records taken were not all exported exactly once after %s with no export landing for the last 60 s: exported=%d unique=%d dupes=%d dropped=%d maxReqBytes=%d",
+				elapsed, exported, unique, dupes, readDroppedTotal(t, reader), maxReq)
+		})
 
 	exported, unique, dupes, maxReq := h.stats()
 	dropped := readDroppedTotal(t, reader)

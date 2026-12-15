@@ -7,6 +7,7 @@ package otlplogs
 // really retain.
 
 import (
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -156,8 +157,11 @@ func TestOTLPWriter_MemoryBoundedDuringOutageNestedBulk(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}()
-	waitFor(t, 120*time.Second, func() bool { return written.Load() >= target },
-		"writes did not reach the target in time")
+	waitForForward(t, 60*time.Second, 5*time.Minute, written.Load,
+		func() bool { return written.Load() >= target },
+		func(elapsed time.Duration) string {
+			return fmt.Sprintf("writes did not reach %d: %d were done after %s with no write landing for the last 60 s", target, written.Load(), elapsed)
+		})
 	stop()
 	wait()
 	close(sampleDone)
