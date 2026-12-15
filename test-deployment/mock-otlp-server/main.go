@@ -145,7 +145,7 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer(
-		grpc.MaxRecvMsgSize(10*1024*1024), // 10MB
+		grpc.MaxRecvMsgSize(10 * 1024 * 1024), // 10MB
 	)
 	collectorlogspb.RegisterLogsServiceServer(grpcServer, server)
 
