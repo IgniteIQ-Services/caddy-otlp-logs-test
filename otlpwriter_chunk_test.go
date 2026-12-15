@@ -256,12 +256,15 @@ func TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks(t *testing.T) {
 	wr, err := w.OpenWriter()
 	require.NoError(t, err)
 
-	// ~100 KiB records: several chunks of at most 4 MiB, so the second
-	// chunk can fail while the first is confirmed.
+	// ~50 KiB records: two chunks of at most 4 MiB, so the second chunk can
+	// fail while the first is confirmed. The pad stays at 50 KiB because the
+	// heap estimate counts it (4x at any depth): the whole batch must stay
+	// under the 32 MiB retention bound or the Write path starts dropping
+	// records the test expects to see exported.
 	const total = 100
 	entries := make([][]byte, 0, total)
 	for i := 0; i < total; i++ {
-		_, b := sizedEntry(100_000)
+		_, b := sizedEntry(50_000)
 		entries = append(entries, b)
 	}
 	for _, b := range entries {
@@ -308,9 +311,11 @@ func TestOTLPWriter_RetriedOutBatchReholdsOnlyUnsentRecords(t *testing.T) {
 	require.NoError(t, err)
 	ow := wr.(*otlpWriter)
 
+	// ~50 KiB records (see TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks
+	// for why the pad must stay small): two chunks, the first confirmed.
 	const total = 100
 	for i := 0; i < total; i++ {
-		_, b := sizedEntry(100_000)
+		_, b := sizedEntry(50_000)
 		_, err := wr.Write(b)
 		require.NoError(t, err)
 	}
@@ -376,9 +381,11 @@ func TestOTLPWriter_AbandonedSendNamesUnsentRecords(t *testing.T) {
 	wr, err := w.OpenWriter()
 	require.NoError(t, err)
 
+	// ~50 KiB records (see TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks
+	// for why the pad must stay small): two chunks, the first confirmed.
 	const total = 100
 	for i := 0; i < total; i++ {
-		_, b := sizedEntry(100_000)
+		_, b := sizedEntry(50_000)
 		_, err := wr.Write(b)
 		require.NoError(t, err)
 	}
