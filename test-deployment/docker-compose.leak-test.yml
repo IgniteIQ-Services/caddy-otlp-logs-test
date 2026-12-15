@@ -71,8 +71,10 @@ services:
     # written out here) makes each request URI — and so each access log
     # entry the writer exports — about LEAK_PAD_BYTES bytes long instead of
     # about 100: the writer without the fix holds its records by number,
-    # not bytes, so it grows about three to four times as fast at the same
-    # rate and the leak shows at low rates too.
+    # not bytes, so with the 2048-byte pad (records of about 2.1 KB) it
+    # grows 0.85 to 0.95 MiB per log/s and crosses the leak test's 128 MiB
+    # threshold from about 150 logs/s on — the leak shows at low rates
+    # too.
     command: >
       sh -c 'pad=$$(tr -dc a-z0-9 </dev/urandom | head -c ${LEAK_PAD_BYTES:-2048});
       load() { while :; do wget -q -O /dev/null "http://caddy:80/test/leak?w=$$1&n=$$RANDOM$$RANDOM&p=$$pad" || true; done; };

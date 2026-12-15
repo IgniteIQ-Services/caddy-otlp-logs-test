@@ -41,27 +41,42 @@
 # Caddy tasks than replicas, or a load too low to show the leak end with
 # exit 2.
 #
-# Why the gate is 200 logs/s and the pad 2048 bytes (measured in one
-# Docker, the leak-test runs of 2026-12-15; growth = a task's highest
-# outage memory minus its own flat value, per task):
+# Why the gate is 200 logs/s and the pad 2048 bytes (measured in Docker,
+# the leak-test runs of 2026-12-15; growth = a task's highest outage
+# memory minus its own flat value, per task; the rate is the run's steady
+# rate, which a probe's reading only approximates — see check_load_rate):
 #
-#   writer        rate (logs/s)  pad   growth (MiB)   verdict the test gave
-#   without fix   197            none  53.7 / 53.3    NO-LEAK (wrong: the leak was present)
-#   without fix   378 / 440      none  163 / 154      LEAK
-#   fixed         111 to 524     none  30 to 69       NO-LEAK
+#   writer        rate (logs/s)  pad    growth (MiB)   verdict the test gave
+#   without fix   91             2048   79.6 / 79.8    under the threshold (the gate refuses the rate)
+#   without fix   103            2048   97.8 / 98.7    under the threshold (the gate refuses the rate)
+#   without fix   197            2048  167.1 / 168.4   LEAK
+#   without fix   259            2048  157.0 / 169.8   LEAK
+#   without fix   414            2048  187.8 / 190.3   LEAK
+#   fixed         340            2048   36.2 / 34.6    NO-LEAK
+#   fixed         252            8192   29.0 / 38.6    NO-LEAK
 #
 # The writer without the fix keeps records by number, not bytes, and grew
 # about 0.33 MiB per log/s with the ~100-byte records the loader used to
 # ask for, so the 128 MiB threshold was crossed only from about 390 logs/s
 # on — while the same 32 loops measured 105 to 651 logs/s in ten runs. The
-# loader therefore pads its URLs (LEAK_PAD_BYTES, 2048 bytes by default:
-# each record is about 2.1 KB and that writer holds about three to four
-# times the memory at the same rate, crossing the threshold from about
-# 110-130 logs/s on), and the load gate is MIN_LOG_RATE=200 logs/s so that
-# every run that passes it is in the range where the writer without the
-# fix cannot stay under the threshold. Both numbers are estimates from
-# those runs, rechecked by the Docker runs made after every change here:
-# the Docker run decides.
+# loader therefore pads its URLs (LEAK_PAD_BYTES, 2048 bytes by default,
+# each record about 2.1 KB): with them that writer grows 0.85 to 0.95 MiB
+# per log/s and crosses the threshold from about 150 logs/s on. The rates
+# below that crossing that the loader gives (91 and 103 in the table) sit
+# below the gate, and the lowest rate measured above it, 197 logs/s, grew
+# 167 and 168 MiB — 39 MiB beyond the threshold — so the load gate
+# MIN_LOG_RATE=200 logs/s keeps every run that passes it in the range
+# where that writer cannot stay under the threshold. These are the
+# measurements of those runs, rechecked by the Docker runs made after
+# every change here: the Docker run decides.
+#
+# The load the verdict rests on is measured before the outage (phase 1):
+# after it the mock is a new task whose count starts at zero and takes
+# the WAL backlog first, so a probe there can read several times the live
+# load. The RESULT line's rate= is always the phase-1 gate's reading; the
+# check before a NO-LEAK reads the new task's count alone (one task's
+# count only grows: it can read high, never low) and ends the run
+# COULD-NOT-RUN below the gate without changing rate=.
 #
 # What the gate means for the verdict: a rate below it ends the run
 # COULD-NOT-RUN (exit 2), never NO-LEAK, naming the rate it measured and
@@ -100,10 +115,11 @@ SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-10}"
 LOAD_PROBE_SECONDS="${LOAD_PROBE_SECONDS:-15}"   # two mock readings this far apart
 MIN_LOG_RATE="${MIN_LOG_RATE:-200}"              # logs/s the mock must receive, both tasks: below the gate the
                                                  # run ends COULD-NOT-RUN (exit 2), never NO-LEAK — with the
-                                                 # 2048-byte pad the writer without the fix crosses
-                                                 # LEAK_THRESHOLD_MIB from about 110-130 logs/s on, so 200 keeps
-                                                 # every passing run in the range where that writer cannot stay
-                                                 # under the threshold (see the table in the header)
+                                                 # 2048-byte pad the writer without the fix grows 0.85 to
+                                                 # 0.95 MiB per log/s and crosses LEAK_THRESHOLD_MIB from
+                                                 # about 150 logs/s on, so 200 keeps every passing run at
+                                                 # least 39 MiB beyond it (197 logs/s grew 167 and 168 MiB;
+                                                 # see the table in the header)
 LOAD_PROBE_ATTEMPTS="${LOAD_PROBE_ATTEMPTS:-3}"  # a low reading is probed again, this many times at most
 LEAK_PAD_BYTES="${LEAK_PAD_BYTES:-2048}"         # bytes of pad in the loader's URLs (the compose file
                                                  # interpolates the same variable for the loader; the

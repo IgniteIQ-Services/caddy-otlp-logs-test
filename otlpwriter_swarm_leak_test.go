@@ -306,19 +306,21 @@ func readSwarmLeakFile(t *testing.T, name string) string {
 }
 
 // TestSwarmLeakScriptCatchesLowRateLeaks: a Docker run of this test at 197
-// logs/s with the leak present answered NO-LEAK (the writer without the
-// fix grows about 0.33 MiB per log/s with ~100-byte records, so the 128 MiB
-// threshold is crossed only from about 390 logs/s on, and the gate then was
-// 100 logs/s while ten runs of the same loader measured 105 to 651). The
-// files must make the leak show at low rates — the loader pads its URLs so
-// a log record is about three times larger — and must refuse verdicts that
-// a load below the gate cannot back.
+// logs/s with the leak present answered NO-LEAK (unpadded, ~100-byte
+// records: the writer without the fix grew about 0.33 MiB per log/s, so
+// the 128 MiB threshold was crossed only from about 390 logs/s on, and
+// the gate then was 100 logs/s while ten runs of the same loader measured
+// 105 to 651). The files must make the leak show at low rates — the
+// loader pads its URLs to records of about 2.1 KB, at which that writer
+// grows 0.85 to 0.95 MiB per log/s and crosses the threshold from about
+// 150 logs/s on — and must refuse verdicts that a load below the gate
+// cannot back.
 func TestSwarmLeakScriptCatchesLowRateLeaks(t *testing.T) {
 	script := readSwarmLeakFile(t, "leak-test.sh")
 	compose := readSwarmLeakFile(t, "docker-compose.leak-test.yml")
 
 	require.Contains(t, script, `MIN_LOG_RATE="${MIN_LOG_RATE:-200}"`,
-		"the gate must be 200 logs/s: with the 2048-byte pad the writer without the fix crosses the 128 MiB threshold from about 110-130 logs/s, so every rate above the gate shows the leak")
+		"the gate must be 200 logs/s: with the 2048-byte pad the writer without the fix grows 0.85 to 0.95 MiB per log/s and crosses the 128 MiB threshold from about 150 logs/s on (197 logs/s grew 167 and 168 MiB, 39 MiB beyond it), so every rate above the gate shows the leak")
 	require.Contains(t, script, `LEAK_PAD_BYTES="${LEAK_PAD_BYTES:-2048}"`,
 		"the script must carry the pad's default (and its documentation) for the RESULT line")
 	require.Contains(t, compose, "${LEAK_PAD_BYTES:-2048}",
