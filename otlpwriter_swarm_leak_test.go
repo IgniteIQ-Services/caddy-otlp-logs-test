@@ -62,8 +62,12 @@ func walkYAMLStrings(v any, f func(s string)) {
 // $ with $$").
 func TestSwarmLeakComposeEscapesDollars(t *testing.T) {
 	walkYAMLStrings(loadSwarmLeakCompose(t), func(s string) {
-		require.NotContains(t, strings.ReplaceAll(s, "$$", ""), "$",
-			"a compose string value has a $ that is not written $$: %q", s)
+		// $$ is the escape for a $ the loader's shell must see; the one $$
+		// compose itself interpolates is the pad's length, LEAK_PAD_BYTES.
+		stripped := strings.ReplaceAll(s, "$$", "")
+		stripped = regexp.MustCompile(`\$\{LEAK_PAD_BYTES:-[0-9]+\}`).ReplaceAllString(stripped, "")
+		require.NotContains(t, stripped, "$",
+			"a compose string value has a $ that is neither the $$ escape nor the LEAK_PAD_BYTES interpolation: %q", s)
 	})
 }
 
@@ -229,8 +233,8 @@ func TestSwarmLeakScriptVerdictIsLastStdoutLine(t *testing.T) {
 	script := string(data)
 
 	sites := regexp.MustCompile(`printf 'RESULT: (LEAK|NO-LEAK|COULD-NOT-RUN) exit=[0-9]+ `).FindAllString(script, -1)
-	require.Len(t, sites, 3,
-		"the script must print exactly three RESULT lines (COULD-NOT-RUN, LEAK, NO-LEAK), each matching the grep the verdict is read with")
+	require.Len(t, sites, 4,
+		"the script must print exactly four RESULT lines (COULD-NOT-RUN, LEAK from a dead task via leak_run, LEAK and NO-LEAK from the verdict), each matching the grep the verdict is read with")
 
 	start := strings.Index(script, "diagnostics() {")
 	require.GreaterOrEqual(t, start, 0, "no diagnostics() in the script")
@@ -263,6 +267,8 @@ func TestSwarmLeakScriptSelftest(t *testing.T) {
 	require.Contains(t, string(out), "selftest: ok")
 	require.Contains(t, string(out), "selftest: the flat gate",
 		"the selftest must exercise the flat gate (a rising slot is not flat, a full window within the tolerance is)")
+	require.Contains(t, string(out), "selftest: the verdict",
+		"the selftest must exercise the verdict itself with the stub docker (a dead task row is a LEAK, a rate below the gate after the outage is COULD-NOT-RUN, only a good rate is NO-LEAK)")
 }
 
 // TestSwarmLeakScriptServiceLogsReadStderr: `docker service logs` writes a
@@ -290,4 +296,39 @@ func TestSwarmLeakScriptServiceLogsReadStderr(t *testing.T) {
 			"a docker service logs command must merge docker's stderr into the stream the grep reads, or a container's stderr lines are lost to it: %s", cmd)
 	}
 	require.Greater(t, sites, 0, "the script no longer reads any service logs")
+}
+
+func readSwarmLeakFile(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(swarmLeakTestDir, name))
+	require.NoError(t, err)
+	return string(data)
+}
+
+// TestSwarmLeakScriptCatchesLowRateLeaks: a Docker run of this test at 197
+// logs/s with the leak present answered NO-LEAK (the writer without the
+// fix grows about 0.33 MiB per log/s with ~100-byte records, so the 128 MiB
+// threshold is crossed only from about 390 logs/s on, and the gate then was
+// 100 logs/s while ten runs of the same loader measured 105 to 651). The
+// files must make the leak show at low rates — the loader pads its URLs so
+// a log record is about three times larger — and must refuse verdicts that
+// a load below the gate cannot back.
+func TestSwarmLeakScriptCatchesLowRateLeaks(t *testing.T) {
+	script := readSwarmLeakFile(t, "leak-test.sh")
+	compose := readSwarmLeakFile(t, "docker-compose.leak-test.yml")
+
+	require.Contains(t, script, `MIN_LOG_RATE="${MIN_LOG_RATE:-200}"`,
+		"the gate must be 200 logs/s: with the 2048-byte pad the writer without the fix crosses the 128 MiB threshold from about 110-130 logs/s, so every rate above the gate shows the leak")
+	require.Contains(t, script, `LEAK_PAD_BYTES="${LEAK_PAD_BYTES:-2048}"`,
+		"the script must carry the pad's default (and its documentation) for the RESULT line")
+	require.Contains(t, compose, "${LEAK_PAD_BYTES:-2048}",
+		"the loader's pad must be a compose variable, 2048 bytes by default, so a run can change it")
+	require.Contains(t, compose, "tr -dc a-z0-9 </dev/urandom",
+		"the pad must be made inside the loader's shell (alpine tr and head), not written out in the compose file")
+	require.Contains(t, compose, "&p=$$pad",
+		"the pad must be part of the requested URL, so the access log entry (the writer's record) carries it")
+	require.Equal(t, 4, strings.Count(script, "rate=%slogs/s pad=%s"),
+		"every RESULT line (COULD-NOT-RUN, LEAK from a dead task, LEAK from the verdict, NO-LEAK) must name the measured rate and the pad")
+	require.Contains(t, script, "leak_run",
+		"a run whose samples fail because a caddy task was killed for memory must end LEAK (exit 1), not COULD-NOT-RUN or NO-LEAK")
 }
