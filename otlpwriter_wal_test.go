@@ -8,9 +8,9 @@ package otlplogs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -256,14 +256,16 @@ func TestWALReplaySkipsUndecodableLinesCountedOnce(t *testing.T) {
 		walRecordLine("wal-ok-2", 0),
 	)
 
-	// Capture stderr, where the writer emits its warnings.
-	realStderr := os.Stderr
-	r, wpipe, err := os.Pipe()
-	require.NoError(t, err)
-	os.Stderr = wpipe
-	t.Cleanup(func() { os.Stderr = realStderr })
-
+	// The writer's warnings go to the warnSink hook, set before OpenWriter
+	// starts its goroutines, and are read only after Close has waited for
+	// them (wg.Wait orders the buffer's writes before the read). A swap of
+	// the process-wide os.Stderr — the test's earlier shape — races with any
+	// goroutine that still reads os.Stderr in warnf: a writer another test
+	// left behind, or this one's own send goroutine, warns while the swap or
+	// the restore is in flight, and the race detector stops the binary.
+	var warns bytes.Buffer
 	w := leakTestWriter(t, addr, walPath, func(w *OTLPWriter) {
+		w.warnSink = &warns
 		w.BatchSize = 10
 		w.BatchTimeout = caddy.Duration(100 * time.Millisecond)
 		w.MaxRetries = 3
@@ -283,11 +285,6 @@ func TestWALReplaySkipsUndecodableLinesCountedOnce(t *testing.T) {
 	waitForWriterExported(t, reader, 2)
 	require.NoError(t, wr.Close())
 
-	os.Stderr = realStderr
-	require.NoError(t, wpipe.Close())
-	out, err := io.ReadAll(r)
-	require.NoError(t, err)
-
 	total, unique, _, _ := h.stats()
 	require.Equal(t, 2, total, "only the two decodable lines may be exported")
 	require.Equal(t, 2, unique, "both decodable lines carry a distinct request_id")
@@ -296,7 +293,7 @@ func TestWALReplaySkipsUndecodableLinesCountedOnce(t *testing.T) {
 	require.Equal(t, int64(3), skipped, "every skipped line must be counted in otlp_logs_wal_replay_skipped_total")
 
 	warnings := 0
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(warns.String(), "\n") {
 		if strings.Contains(line, "[WARN OTLP]") && strings.Contains(line, "WAL") {
 			warnings++
 		}
