@@ -832,7 +832,9 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 
 // addToBatch adds a record to the current batch, dropping per policy when
 // the retention bounds are hit (the Write path: the record is already in the
-// WAL, so what is dropped from memory is recoverable from there).
+// WAL, so what is dropped from memory is recoverable from there — but only
+// until the next successful export truncates the whole file: records still
+// unreplayed are lost with it, the recorded truncateWAL residual).
 func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
 	ow.addRecord(record, false)
 }
