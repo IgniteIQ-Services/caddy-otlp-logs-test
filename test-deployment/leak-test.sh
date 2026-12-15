@@ -130,7 +130,8 @@ WORK=""
 SAMPLES_LOG=""
 FAILED_THIS_PHASE=0
 LOAD_RATE=""      # the last rate a probe measured
-RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
+RUN_RATE=""       # the reading of the last accepted gate probe before the outage (the RESULT line's rate=)
+LOAD_RATE_AFTER="" # the last rate a probe measured after the outage (the gate check before a NO-LEAK)
 
 log() { printf '[leak-test] %s\n' "$*"; }
 err() { printf '[leak-test] ERROR: %s\n' "$*" >&2; }
@@ -706,6 +707,12 @@ STUB
     printf '31.0\n' > "${vdir}/hist.final.1"
     printf '30.9\n' > "${vdir}/hist.final.2"
     WORK="$vdir"
+    # the phase-1 gate accepted 250 logs/s before the outage (the selftest
+    # has no phase 1; this value stands in for it): every RESULT line below
+    # must keep that reading as rate=, whatever the probes after the outage
+    # read (B1)
+    RUN_RATE=250
+    LOAD_RATE=250
     # a task row that died with exit 137 and was replaced turns the very
     # same numbers into LEAK, never NO-LEAK or COULD-NOT-RUN
     touch "${stubdir}/.caddydead"
@@ -718,24 +725,38 @@ STUB
     fi
     rm -f "${stubdir}/.caddydead"
     # a rate that passed the gate before the outage and is not met any more
-    # ends COULD-NOT-RUN, never NO-LEAK
+    # on the mock's new task ends COULD-NOT-RUN, never NO-LEAK: the reason
+    # names the new task's reading, and rate= keeps phase 1's (B1, B2)
     rm -f "${stubdir}/.calls"
-    printf '%s\n' 3000 3000 3000 3000 3000 3000 3000 > "${stubdir}/.logsvalues"
+    printf '%s\n' 3000 3000 3000 3000 > "${stubdir}/.logsvalues"
     vrc=0
     vout="$(verdict 2>/dev/null)" || vrc=$?
     if [ "$vrc" -eq 2 ] && printf '%s\n' "$vout" | grep -q '^RESULT: COULD-NOT-RUN exit=2 ' \
-        && printf '%s\n' "$vout" | grep -q 'rate=0logs/s pad=2048'; then :; else
-        err "a rate below the gate after the outage must end COULD-NOT-RUN naming the measured rate and the pad (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+        && printf '%s\n' "$vout" | grep -q 'rate=250logs/s pad=2048' \
+        && printf '%s\n' "$vout" | grep -q 'at 0 logs/s on the mock.s new task stubotlp01'; then :; else
+        err "a rate below the gate after the outage must end COULD-NOT-RUN naming the new task's reading and keeping phase 1's rate= (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
         bad=1
     fi
-    # with a load above the gate the same numbers are NO-LEAK, naming the
-    # rate the gate accepted and the pad
+    # with the mock's count after the outage rising several times faster
+    # than phase 1's rate (the new task takes the WAL backlog first) the
+    # same numbers are NO-LEAK, and rate= still names phase 1's reading,
+    # not the after-outage probe's (B1)
     rm -f "${stubdir}/.calls"
-    printf '%s\n' 4990 5000 5200 5400 > "${stubdir}/.logsvalues"
+    printf '%s\n' 10000 10000 50000 90000 > "${stubdir}/.logsvalues"
     vrc=0
     vout="$(verdict 2>/dev/null)" || vrc=$?
-    if [ "$vrc" -eq 0 ] && printf '%s\n' "$vout" | grep -q '^RESULT: NO-LEAK exit=0 .*rate=200logs/s pad=2048'; then :; else
-        err "a good rate must end NO-LEAK naming the accepted rate and the pad (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+    if [ "$vrc" -eq 0 ] && printf '%s\n' "$vout" | grep -q '^RESULT: NO-LEAK exit=0 .*rate=250logs/s pad=2048' \
+        && ! printf '%s\n' "$vout" | grep -q 'rate=40000logs/s'; then :; else
+        err "a load above the gate must end NO-LEAK with rate= naming phase 1's reading while the after-outage probe reads 40000 logs/s (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+        bad=1
+    fi
+    # a task whose [STATS] line cannot be read is a failed probe: the
+    # after-outage gate fails, and the phase-1 readings are untouched (B2)
+    rm -f "${stubdir}/.calls"
+    vrc=0
+    check_load_rate_after_outage nosuchtask00 >/dev/null 2>&1 || vrc=$?
+    if [ "$vrc" -ne 0 ] && [ "$RUN_RATE" = 250 ] && [ "$LOAD_RATE" = 250 ]; then :; else
+        err "an unreadable task count must fail the after-outage gate and leave the phase-1 readings alone (rc=${vrc}, RUN_RATE=${RUN_RATE}, LOAD_RATE=${LOAD_RATE})"
         bad=1
     fi
     WORK="$saved_work"
@@ -927,8 +948,12 @@ main() {
 # was killed, replaced or is not running, or a growth beyond the threshold,
 # is LEAK; a load that no longer reaches the gate after the outage ends the
 # run COULD-NOT-RUN instead (that run's NO-LEAK claim would not be backed
-# by a load that can show the leak); only the rest is NO-LEAK. A function
-# (not inline in main) so the selftest can drive it with the stub docker.
+# by a load that can show the leak); only the rest is NO-LEAK. The gate
+# after the outage reads the count of the mock's task that then runs, never
+# the service's latest line, and never touches RUN_RATE: every RESULT
+# line's rate= stays the reading of the gate of phase 1, the load the
+# verdict rests on. A function (not inline in main) so the selftest can
+# drive it with the stub docker.
 verdict() {
     local dead_rows reasons='' rc=0 growth slot flat peak final_out=''
     dead_rows="$(caddy_task_rows | dead_task_rows | grep -c . || true)"
@@ -958,8 +983,8 @@ verdict() {
         printf 'RESULT: LEAK exit=1 — rate=%slogs/s pad=%s; %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
             "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$reasons" "$(numbers_so_far)" \
             "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
-    elif ! check_load_rate; then
-        fail_run "load too low to claim no leak after the outage: the leak cannot be shown at ${LOAD_RATE:-no} logs/s (gate ${MIN_LOG_RATE} logs/s, ${LOAD_PROBE_ATTEMPTS} probes)"
+    elif ! check_load_rate_after_outage "$MOCK_TASK_AFTER"; then
+        fail_run "load too low to claim no leak after the outage: the leak cannot be shown at ${LOAD_RATE_AFTER:-${LOAD_RATE:-no}} logs/s on the mock's new task ${MOCK_TASK_AFTER:-none} (gate ${MIN_LOG_RATE} logs/s, ${LOAD_PROBE_ATTEMPTS} probes; rate= stays the gate's reading before the outage)"
     else
         printf 'RESULT: NO-LEAK exit=0 — rate=%slogs/s pad=%s; caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
             "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$(numbers_so_far)" "$final_out" \
@@ -1030,6 +1055,44 @@ check_load_rate() {
     done
     if [ "$ok" -ne 1 ]; then
         err "load too low to show the leak: ${rate:-no} logs/s < ${MIN_LOG_RATE} logs/s on ${LOAD_PROBE_ATTEMPTS} probes"
+        return 1
+    fi
+    return 0
+}
+
+# check_load_rate_after_outage <task-id> — the load gate read again before
+# a NO-LEAK verdict, on the count of the mock's task that runs after the
+# outage only (never the service's latest [STATS] line: after the restart
+# that line can still be the old task's, and the new task's count starts
+# at zero and takes the WAL backlog first, so the service-wide reading
+# measured anything from negative to several times the live load). One
+# task's count only grows, so the reading is the live load plus whatever
+# is left of the backlog: it can read high, it cannot read low, and it
+# guards only that the load did not stop. It never touches RUN_RATE (or
+# LOAD_RATE): the RESULT line's rate= is the reading of the gate of phase
+# 1 in every outcome. A reading that cannot be had (no [STATS] line of
+# that task) is a failed probe, as with check_load_rate; below the gate
+# the run ends COULD-NOT-RUN (exit 2).
+check_load_rate_after_outage() {
+    local task="$1" logs_a logs_b rate attempt ok=0
+    for attempt in $(seq 1 "$LOAD_PROBE_ATTEMPTS"); do
+        logs_a="$(mock_logs_count_of_task "$task")"
+        sleep "$LOAD_PROBE_SECONDS"
+        logs_b="$(mock_logs_count_of_task "$task")"
+        if [ -z "$logs_a" ] || [ -z "$logs_b" ]; then
+            err "could not read the log count of the mock task ${task} ([STATS] line missing, probe ${attempt} of ${LOAD_PROBE_ATTEMPTS})"
+            continue
+        fi
+        rate="$(awk -v a="$logs_b" -v b="$logs_a" -v s="$LOAD_PROBE_SECONDS" 'BEGIN { printf "%.0f", (a - b) / s }')"
+        LOAD_RATE_AFTER="$rate"
+        log "load after the outage: the mock's task ${task} received ${rate} logs/s (${logs_b} - ${logs_a} over ${LOAD_PROBE_SECONDS}s, backlog included, probe ${attempt} of ${LOAD_PROBE_ATTEMPTS})"
+        if awk -v r="$rate" -v m="$MIN_LOG_RATE" 'BEGIN { exit !(r >= m) }'; then
+            ok=1
+            break
+        fi
+    done
+    if [ "$ok" -ne 1 ]; then
+        err "load too low to claim no leak after the outage: ${rate:-no} logs/s on the mock's task ${task} < ${MIN_LOG_RATE} logs/s on ${LOAD_PROBE_ATTEMPTS} probes"
         return 1
     fi
     return 0
