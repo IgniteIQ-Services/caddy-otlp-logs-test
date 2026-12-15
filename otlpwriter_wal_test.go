@@ -138,6 +138,38 @@ func readCounterTotal(t *testing.T, reader *sdkmetric.ManualReader, name string)
 	return 0
 }
 
+// newManualMetricReader installs a meter provider backed by a manual reader
+// for one test and restores the previous provider on cleanup, so a test can
+// read the writer's own counters with readCounterTotal.
+func newManualMetricReader(t *testing.T) *sdkmetric.ManualReader {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prev)
+		_ = reader.Shutdown(context.Background())
+	})
+	return reader
+}
+
+// waitForWriterExported waits until the writer itself has resolved the export
+// of n records: its otlp_logs_exported_total counter is incremented only
+// after the gRPC call has returned. Waiting for the endpoint's received count
+// is not enough: the endpoint counts a request before it answers it, so a
+// test that closes the writer while the last answer is still on its way
+// cancels that call (Close cancels every send context); the writer then
+// re-holds the chunk and Close's final flush exports it once more, which the
+// writer's at-least-once design allows, and the test's exactly-once
+// assertions fail. Once the writer's own counter has counted a record, no
+// call carrying it is in flight, so Close cannot cancel one.
+func waitForWriterExported(t *testing.T, reader *sdkmetric.ManualReader, n int) {
+	t.Helper()
+	waitFor(t, 60*time.Second, func() bool {
+		return readCounterTotal(t, reader, "otlp_logs_exported_total") >= int64(n)
+	}, fmt.Sprintf("the writer never resolved the export of %d records", n))
+}
+
 // TestWALReplaysRecordsWrittenDuringOutage is the core WAL guarantee: records
 // accepted while the endpoint was down sit in the WAL and must be exported,
 // exactly once, after a restart against a healthy endpoint — and the WAL must

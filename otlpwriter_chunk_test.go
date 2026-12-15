@@ -242,6 +242,7 @@ func TestOTLPWriter_ChunkRetrySendsConfirmedChunksOnce(t *testing.T) {
 // exactly once, and the endpoint sees exactly one call per chunk plus the two
 // failed attempts - the confirmed first chunk is never re-sent.
 func TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks(t *testing.T) {
+	reader := newManualMetricReader(t)
 	h := &failCallsHandler{leakOTLPHandler: newLeakHandler(endpointAnswers), fail: map[int]bool{2: true, 3: true}}
 	_, addr := createChunkServer(t, h)
 
@@ -275,6 +276,10 @@ func TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks(t *testing.T) {
 		_, unique, _, _ := h.stats()
 		return unique == total
 	}, "the batch was never fully exported")
+	// The endpoint counts a request before it answers it: only once the
+	// writer's own counter has resolved the batch is no answer in flight,
+	// so Close cannot cancel one and re-export its chunk (at-least-once).
+	waitForWriterExported(t, reader, total)
 	require.NoError(t, wr.Close())
 
 	exported, unique, dupes, maxReq := h.stats()
