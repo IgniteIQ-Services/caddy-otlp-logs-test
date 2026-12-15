@@ -66,6 +66,9 @@ SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-10}"
 LOAD_PROBE_SECONDS="${LOAD_PROBE_SECONDS:-15}"   # two mock readings this far apart
 MIN_LOG_RATE="${MIN_LOG_RATE:-100}"              # logs/s the mock must receive, both tasks
 LOAD_PROBE_ATTEMPTS="${LOAD_PROBE_ATTEMPTS:-3}"  # a low reading is probed again, this many times at most
+LEAK_PAD_BYTES="${LEAK_PAD_BYTES:-2048}"         # bytes of pad in the loader's URLs (the compose file
+                                                 # interpolates the same variable for the loader; the
+                                                 # script uses it only for the RESULT line's pad= field)
 OUTAGE_DURATION="${OUTAGE_DURATION:-210}"        # seconds with the endpoint hanging
 OUTAGE_SAMPLE_INTERVAL="${OUTAGE_SAMPLE_INTERVAL:-15}"
 OTLP_CONVERGE_TIMEOUT="${OTLP_CONVERGE_TIMEOUT:-90}"
@@ -427,9 +430,10 @@ selftest() {
         || { err "the mock server has no MOCK_HANG switch"; bad=1; }
 
     # every `$` in the compose file (outside comments) must be `docker stack
-    # deploy`'s `$$` escape, or compose interpolates it before swarm sees it
-    if sed 's/#.*//' "$COMPOSE_FILE" | sed 's/\$\$//g' | grep -q '\$'; then
-        err "$COMPOSE_FILE has a \$ that is not written \$\$"
+    # deploy`'s `$$` escape, or compose interpolates it before swarm sees it;
+    # the one `$` compose itself must interpolate is the pad's length
+    if sed 's/#.*//' "$COMPOSE_FILE" | sed 's/\$\$//g; s/\${LEAK_PAD_BYTES:-[0-9]*}//g' | grep -q '\$'; then
+        err "$COMPOSE_FILE has a \$ that is neither written \$\$ nor the \${LEAK_PAD_BYTES:-N} interpolation"
         bad=1
     fi
     if sed 's/#.*//' "$COMPOSE_FILE" | grep -qE '^\s*ports:'; then

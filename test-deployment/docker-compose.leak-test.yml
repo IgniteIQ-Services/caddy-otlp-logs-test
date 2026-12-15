@@ -62,11 +62,20 @@ services:
   # Steady request load from inside the stack: 32 tight wget loops against
   # /test/*, whose access log entries are what the OTLP writer exports.
   # A `$` written for the shell inside a compose command must be `$$`, or
-  # compose interpolates it before swarm ever sees the file.
+  # compose interpolates it before swarm ever sees the file; the one `$`
+  # compose itself must interpolate is the pad's length, so that a run can
+  # change it: LEAK_PAD_BYTES=4096 ./leak-test.sh.
   loader:
     image: alpine:latest
+    # The pad (made inside the loader's shell with alpine's tr and head, not
+    # written out here) makes each request URI — and so each access log
+    # entry the writer exports — about LEAK_PAD_BYTES bytes long instead of
+    # about 100: the writer without the fix holds its records by number,
+    # not bytes, so it grows about three to four times as fast at the same
+    # rate and the leak shows at low rates too.
     command: >
-      sh -c 'load() { while :; do wget -q -O /dev/null "http://caddy:80/test/leak?w=$$1&n=$$RANDOM$$RANDOM" || true; done; };
+      sh -c 'pad=$$(tr -dc a-z0-9 </dev/urandom | head -c ${LEAK_PAD_BYTES:-2048});
+      load() { while :; do wget -q -O /dev/null "http://caddy:80/test/leak?w=$$1&n=$$RANDOM$$RANDOM&p=$$pad" || true; done; };
       i=0; while [ $$i -lt 32 ]; do load $$i & i=$$((i+1)); done; wait'
     networks:
       - otlp-leak-net
