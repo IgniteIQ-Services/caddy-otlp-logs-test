@@ -132,15 +132,18 @@ func TestOTLPWriter_MemoryBoundedDuringOutageNestedBulk(t *testing.T) {
 		w.MaxRetries = 1
 		w.RetryDelay = caddy.Duration(10 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	// ~24 KiB of bulk inside the nested request object per entry.
 	const target = 6000
 	var written atomic.Int64
-	stop, wait := writeSized(wr, target, &written, 24_000)
+	stop, wait := writeSized(t, wr, target, &written, 24_000)
 
 	sampleDone := make(chan struct{})
+	stopSampling := sync.OnceFunc(func() { close(sampleDone) })
+	// The sampler must not outlive the test either (see writeFrom's
+	// cleanup for the writer's own goroutines).
+	t.Cleanup(stopSampling)
 	var sampleMu sync.Mutex
 	var samples []float64
 	go func() {
@@ -164,7 +167,7 @@ func TestOTLPWriter_MemoryBoundedDuringOutageNestedBulk(t *testing.T) {
 		})
 	stop()
 	wait()
-	close(sampleDone)
+	stopSampling()
 	require.NoError(t, wr.Close())
 
 	sampleMu.Lock()
@@ -179,8 +182,10 @@ func TestOTLPWriter_MemoryBoundedDuringOutageNestedBulk(t *testing.T) {
 }
 
 // writeSized is writeFrom for sizedEntry records: 4 goroutines writing
-// unique nested-bulk entries until written reaches target.
-func writeSized(wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, pad int) (stop func(), wait func()) {
+// unique nested-bulk entries until written reaches target. Like writeFrom
+// it stops and waits from a registered cleanup, so it cannot outlive the
+// test (writeFrom's comment says why).
+func writeSized(t *testing.T, wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, pad int) (stop func(), wait func()) {
 	var wg sync.WaitGroup
 	stopCh := make(chan struct{})
 	for g := 0; g < 4; g++ {
@@ -205,5 +210,8 @@ func writeSized(wr interface{ Write([]byte) (int, error) }, target int64, writte
 			}
 		}()
 	}
-	return func() { close(stopCh) }, func() { wg.Wait() }
+	stop = sync.OnceFunc(func() { close(stopCh) })
+	wait = wg.Wait
+	t.Cleanup(func() { stop(); wait() })
+	return stop, wait
 }

@@ -189,8 +189,8 @@ func TestOTLPWriter_ChunkRetrySendsConfirmedChunksOnce(t *testing.T) {
 		w.RetryDelay = caddy.Duration(100 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
+	var err error
 
 	const smallsBefore, smallsAfter = 100, 50
 	for i := 0; i < smallsBefore; i++ {
@@ -257,8 +257,7 @@ func TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks(t *testing.T) {
 		w.RetryDelay = caddy.Duration(50 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	// ~50 KiB records: two chunks of at most 4 MiB, so the second chunk can
 	// fail while the first is confirmed. The pad stays at 50 KiB because the
@@ -316,8 +315,7 @@ func TestOTLPWriter_RetriedOutBatchReholdsOnlyUnsentRecords(t *testing.T) {
 		w.RetryDelay = caddy.Duration(50 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 	ow := wr.(*otlpWriter)
 
 	// ~50 KiB records (see TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks
@@ -398,8 +396,7 @@ func TestOTLPWriter_AbandonedSendNamesUnsentRecords(t *testing.T) {
 		w.RetryDelay = caddy.Duration(2 * time.Second) // the abandonment lands inside this delay
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	// ~50 KiB records (see TestOTLPWriter_ChunkFailureRetriesOnlyUnsentChunks
 	// for why the pad must stay small): two chunks, the first confirmed.

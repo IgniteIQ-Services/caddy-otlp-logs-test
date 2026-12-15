@@ -186,8 +186,7 @@ func TestWALReplaysRecordsWrittenDuringOutage(t *testing.T) {
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(500 * time.Millisecond)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 	const n = 300
 	for i := 0; i < n; i++ {
 		_, b := leakEntry()
@@ -210,9 +209,7 @@ func TestWALReplaysRecordsWrittenDuringOutage(t *testing.T) {
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr2, err := w2.OpenWriter()
-	require.NoError(t, err)
-	defer wr2.Close()
+	openWriterForTest(t, w2)
 
 	waitFor(t, 20*time.Second, func() bool {
 		total, unique, _, _ := h.stats()
@@ -272,8 +269,7 @@ func TestWALReplaySkipsUndecodableLinesCountedOnce(t *testing.T) {
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	waitFor(t, 20*time.Second, func() bool {
 		total, unique, _, _ := h.stats()
@@ -324,9 +320,7 @@ func TestWALReplayToleratesLineLongerThan64KiB(t *testing.T) {
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer wr.Close()
+	openWriterForTest(t, w)
 
 	waitFor(t, 20*time.Second, func() bool {
 		total, unique, _, _ := h.stats()
@@ -353,14 +347,23 @@ func TestWALReplayStreamsThroughBoundedMemory(t *testing.T) {
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	maxHeap := 0.0
 	done := make(chan struct{})
+	sampleStop := make(chan struct{})
+	// The sampler's loop ends with the replay; if a wait gives up before
+	// that (t.Fatal), the cleanup stops it instead of leaving it sampling
+	// for the rest of the binary's run, and waits so maxHeap is settled.
+	t.Cleanup(func() { close(sampleStop); <-done })
 	go func() {
 		defer close(done)
 		for {
+			select {
+			case <-sampleStop:
+				return
+			default:
+			}
 			total, _, _, _ := h.stats()
 			if total >= count {
 				return
@@ -412,8 +415,7 @@ func TestCloseDuringWALReplayReturnsPromptly(t *testing.T) {
 		w.Timeout = caddy.Duration(500 * time.Millisecond)
 	})
 	g0 := runtime.NumGoroutine()
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	time.Sleep(time.Second) // let the replay get underway
 	start := time.Now()
@@ -476,8 +478,7 @@ func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
 		// the 32 MiB cap, whatever the scheduling.
 		w.MaxBatchSize = 30000
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	// Wait until the replay is streaming out (an export has happened) but
 	// the WAL is far from fully exported, then write new entries while it

@@ -70,9 +70,7 @@ func TestTelemetryWriteSpan(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	writer, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer writer.Close()
+	writer := openWriterForTest(t, w)
 
 	// Write a log entry
 	logEntry := `{"level":"info","ts":1234567890,"msg":"test message","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7"}`
@@ -145,9 +143,7 @@ func TestTelemetryBatchExportSpans(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	writer, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer writer.Close()
+	writer := openWriterForTest(t, w)
 
 	// Write multiple logs to trigger batch
 	for i := 0; i < 5; i++ {
@@ -227,9 +223,7 @@ func TestTelemetryErrorRecording(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	writer, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer writer.Close()
+	writer := openWriterForTest(t, w)
 
 	// Write a log that will fail
 	logEntry := `{"level":"error","ts":1234567890,"msg":"error message"}`
@@ -293,9 +287,7 @@ func TestTelemetryMetrics(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	writer, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer writer.Close()
+	writer := openWriterForTest(t, w)
 
 	// Write logs to trigger metrics
 	for i := 0; i < 2; i++ {
@@ -362,9 +354,7 @@ func TestTelemetryTraceContextPropagation(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	writer, err := w.OpenWriter()
-	require.NoError(t, err)
-	defer writer.Close()
+	writer := openWriterForTest(t, w)
 
 	// Test both snake_case and camelCase field names
 	testCases := []struct {
@@ -441,8 +431,9 @@ func TestTelemetryDroppedLogsMetric(t *testing.T) {
 	err := w.Provision(caddy.Context{})
 	require.NoError(t, err)
 
-	_, err = w.OpenWriter()
-	require.NoError(t, err)
+	// The writer this test opened is closed by a cleanup like every other:
+	// even a skipped test must not leave it (and its goroutines) behind.
+	openWriterForTest(t, w)
 
 	// Skip the dropped logs test for now since we can't easily access internal fields
 	t.Skip("Skipping dropped logs test - internal implementation details")

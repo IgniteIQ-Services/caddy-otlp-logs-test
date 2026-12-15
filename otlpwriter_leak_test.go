@@ -8,6 +8,7 @@ package otlplogs
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -188,6 +189,23 @@ func leakTestWriter(t *testing.T, addr, walPath string, mutate func(*OTLPWriter)
 	return w
 }
 
+// openWriterForTest opens w and registers a cleanup that closes the writer
+// when the test ends, for any reason: a wait that gives up inside the test
+// (t.Fatal) would otherwise leave the writer, its goroutines, its gRPC
+// client and the records it retains (up to the 32 MiB bound against a
+// failing endpoint) alive for the rest of the test binary's run - leftovers
+// that failed another test's memory bound and raced its os.Stderr swap.
+// Close is idempotent (it returns nil when already closed), so a test that
+// closes the writer on its own last line pays nothing for the cleanup's
+// second Close.
+func openWriterForTest(t *testing.T, w *OTLPWriter) io.WriteCloser {
+	t.Helper()
+	wr, err := w.OpenWriter()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wr.Close() })
+	return wr
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -234,8 +252,13 @@ func waitForForward(t *testing.T, stallWindow, maxOverall time.Duration, progres
 	}
 }
 
-// writeFrom spawns 4 goroutines that write unique entries until written reaches target.
-func writeFrom(wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, perWriteSleep time.Duration) (stop func(), wait func()) {
+// writeFrom spawns 4 goroutines that write unique entries until written
+// reaches target. They must not outlive the test, whatever ended it: a wait
+// that gives up (t.Fatal) leaves them writing. stop is idempotent, so the
+// cleanup and the test's own stop() both work, and the cleanup waits: the
+// goroutines are done before the writer's own cleanup (registered earlier,
+// so run later) closes it.
+func writeFrom(t *testing.T, wr interface{ Write([]byte) (int, error) }, target int64, written *atomic.Int64, perWriteSleep time.Duration) (stop func(), wait func()) {
 	var wg sync.WaitGroup
 	stopCh := make(chan struct{})
 	for g := 0; g < 4; g++ {
@@ -262,7 +285,10 @@ func writeFrom(wr interface{ Write([]byte) (int, error) }, target int64, written
 			}
 		}()
 	}
-	return func() { close(stopCh) }, func() { wg.Wait() }
+	stop = sync.OnceFunc(func() { close(stopCh) })
+	wait = wg.Wait
+	t.Cleanup(func() { stop(); wait() })
+	return stop, wait
 }
 
 // readDroppedTotal reads otlp_logs_dropped_total from a manual reader.
@@ -314,17 +340,20 @@ func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
 		w.MaxRetries = 1
 		w.RetryDelay = caddy.Duration(10 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	const target = 12000
 	var written atomic.Int64
-	stop, wait := writeFrom(wr, target, &written, time.Millisecond)
+	stop, wait := writeFrom(t, wr, target, &written, time.Millisecond)
 
 	// Sample the live heap for the whole run: the retention bound engages
 	// at a point that depends on scheduling, so single before/after points
 	// can straddle it. Whatever that point is, the peak must hold.
 	sampleDone := make(chan struct{})
+	stopSampling := sync.OnceFunc(func() { close(sampleDone) })
+	// The sampler must not outlive the test either (its loop only ends
+	// when the writes do; a t.Fatal before that left it sampling forever).
+	t.Cleanup(stopSampling)
 	var sampleMu sync.Mutex
 	var samples []float64
 	go func() {
@@ -348,7 +377,7 @@ func TestOTLPWriter_MemoryBoundedDuringOutage(t *testing.T) {
 		})
 	stop()
 	wait()
-	close(sampleDone)
+	stopSampling()
 	require.NoError(t, wr.Close())
 
 	sampleMu.Lock()
@@ -388,12 +417,11 @@ func TestOTLPWriter_RequestSizeBoundedAndExactlyOnce(t *testing.T) {
 		w.BatchSize = 1000000 // the count trigger never fires; the ticker drives the sends
 		w.BatchTimeout = caddy.Duration(3 * time.Second)
 	})
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 
 	const total = 12000
 	var written atomic.Int64
-	stop, wait := writeFrom(wr, total, &written, time.Millisecond)
+	stop, wait := writeFrom(t, wr, total, &written, time.Millisecond)
 
 	// Bring the endpoint back only after the first export attempt failed:
 	// the outage phase must retain, not export. The budget follows the run
@@ -452,8 +480,7 @@ func TestOTLPWriter_CloseBoundedWhenEndpointNeverAnswers(t *testing.T) {
 		w.Timeout = caddy.Duration(2 * time.Second)
 	})
 	g0 := runtime.NumGoroutine()
-	wr, err := w.OpenWriter()
-	require.NoError(t, err)
+	wr := openWriterForTest(t, w)
 	for i := 0; i < 100; i++ {
 		_, b := leakEntry()
 		_, err := wr.Write(b)
@@ -505,8 +532,7 @@ func TestOTLPWriter_OpenCloseCyclesStayFlat(t *testing.T) {
 			w.RetryDelay = caddy.Duration(10 * time.Millisecond)
 			w.Timeout = caddy.Duration(1 * time.Second)
 		})
-		wr, err := w.OpenWriter()
-		require.NoError(t, err)
+		wr := openWriterForTest(t, w)
 		for i := 0; i < 100; i++ {
 			_, b := leakEntry()
 			_, err := wr.Write(b)
