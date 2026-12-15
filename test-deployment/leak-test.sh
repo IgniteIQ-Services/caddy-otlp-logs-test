@@ -40,6 +40,40 @@
 # and is never replaced by the last value; too many failed samples, fewer
 # Caddy tasks than replicas, or a load too low to show the leak end with
 # exit 2.
+#
+# Why the gate is 200 logs/s and the pad 2048 bytes (measured in one
+# Docker, the leak-test runs of 2026-12-15; growth = a task's highest
+# outage memory minus its own flat value, per task):
+#
+#   writer        rate (logs/s)  pad   growth (MiB)   verdict the test gave
+#   without fix   197            none  53.7 / 53.3    NO-LEAK (wrong: the leak was present)
+#   without fix   378 / 440      none  163 / 154      LEAK
+#   fixed         111 to 524     none  30 to 69       NO-LEAK
+#
+# The writer without the fix keeps records by number, not bytes, and grew
+# about 0.33 MiB per log/s with the ~100-byte records the loader used to
+# ask for, so the 128 MiB threshold was crossed only from about 390 logs/s
+# on — while the same 32 loops measured 105 to 651 logs/s in ten runs. The
+# loader therefore pads its URLs (LEAK_PAD_BYTES, 2048 bytes by default:
+# each record is about 2.1 KB and that writer holds about three to four
+# times the memory at the same rate, crossing the threshold from about
+# 110-130 logs/s on), and the load gate is MIN_LOG_RATE=200 logs/s so that
+# every run that passes it is in the range where the writer without the
+# fix cannot stay under the threshold. Both numbers are estimates from
+# those runs, rechecked by the Docker runs made after every change here:
+# the Docker run decides.
+#
+# What the gate means for the verdict: a rate below it ends the run
+# COULD-NOT-RUN (exit 2), never NO-LEAK, naming the rate it measured and
+# the gate — the leak cannot be shown at that rate. The gate is checked
+# before the outage and again before a NO-LEAK verdict, so a rate that
+# passed the first reading and is not met any more also ends the run
+# COULD-NOT-RUN. The RESULT line names the last accepted gate reading
+# (rate=) and the pad (pad=) in all three outcomes. A caddy task killed
+# for memory — Docker replaces it — is a LEAK (exit 1, deadTaskRows
+# named) whatever the samples managed to take; its slot keeps its highest
+# outage sample, and samples that fail because the task is gone are a
+# leak, not a failed run.
 
 set -eu
 
@@ -220,6 +254,13 @@ note_failed_sample() {
     FAILED_THIS_PHASE=$((FAILED_THIS_PHASE + 1))
     log "sample FAILED (${1}, ${FAILED_THIS_PHASE}/${MAX_FAILED_SAMPLES} allowed)"
     if [ "$FAILED_THIS_PHASE" -gt "$MAX_FAILED_SAMPLES" ]; then
+        local dead
+        dead="$(caddy_task_rows | dead_task_rows | grep -c . || true)"
+        if [ "$dead" -gt 0 ]; then
+            # the samples fail because the task is gone — killed for memory
+            # and replaced: that is the leak itself, not a failed run
+            leak_run "too many failed memory samples in phase ${1}: ${dead} caddy task row(s) not Running (a task killed for memory is a leak)"
+        fi
         fail_run "too many failed memory samples in phase ${1}"
     fi
 }
@@ -548,7 +589,34 @@ selftest() {
 # for the stream that matters: a container's stderr lines come out of the
 # command's own stderr, its stdout lines out of stdout.
 set -u
-if [ "${1:-}" = service ] && [ "${2:-}" = ps ]; then exit 0; fi
+d="$(dirname "$0")"
+if [ "${1:-}" = service ] && [ "${2:-}" = ps ]; then
+    # the service name is the first argument after `ps` that is neither an
+    # option nor an option's value (--format takes one)
+    svc=""
+    skip=0
+    for a in "${@:3}"; do
+        if [ "$skip" = 1 ]; then skip=0; continue; fi
+        case "$a" in
+            --format) skip=1 ;;
+            --*) : ;;
+            *) svc="$a"; break ;;
+        esac
+    done
+    if [ "$svc" = otlpleaktest_caddy ]; then
+        # with a .caddydead file next to this stub, slot 1 also has a
+        # replaced task row that died with exit 137 (an OOM kill)
+        printf '%s\n' \
+            'otlpleaktest_caddy.1	desired=Running	current=Running 5 minutes ago	error='
+        if [ -f "${d}/.caddydead" ]; then
+            printf '%s\n' \
+                'otlpleaktest_caddy.1.5	desired=Running	current=Failed 40 seconds ago	error=task: non-zero exit (137)'
+        fi
+        printf '%s\n' \
+            'otlpleaktest_caddy.2	desired=Running	current=Running 5 minutes ago	error='
+    fi
+    exit 0
+fi
 if [ "${1:-}" != service ] || [ "${2:-}" != logs ]; then exit 0; fi
 svc="${@: -1}"
 case "$svc" in
@@ -556,7 +624,6 @@ otlpleaktest_otlp-server)
     # with a .logsvalues file next to this stub, the [STATS] Logs value is
     # that file's next line (one per call, the last repeats): a scripted
     # count the load gate can be driven with. Without it, a fixed count.
-    d="$(dirname "$0")"
     n=1187
     if [ -f "${d}/.logsvalues" ]; then
         c="$(cat "${d}/.calls" 2>/dev/null || printf '0\n')"
@@ -625,6 +692,53 @@ STUB
         err "a load that never reaches the minimum must fail the gate only after the last probe (rc=${rc}, output: $(printf '%s' "$out" | tr '\n' ' '))"
         bad=1
     fi
+    log 'selftest: the verdict (stub docker): a dead task is LEAK, a rate below the gate after the outage is COULD-NOT-RUN, a good rate is NO-LEAK'
+    # the numbers of the run that answered NO-LEAK with the leak present
+    # (197 logs/s: growth 53.7/53.3 MiB, under the threshold), and a final
+    # sample lower than the peak, as it reads after a task replacement
+    local vdir vout vrc
+    vdir="${selftmp}/verdict"
+    mkdir -p "$vdir"
+    printf '22.510\n' > "${vdir}/hist.flat.1"
+    printf '22.210\n' > "${vdir}/hist.flat.2"
+    printf '76.240\n' > "${vdir}/outagemax.1"
+    printf '75.470\n' > "${vdir}/outagemax.2"
+    printf '31.0\n' > "${vdir}/hist.final.1"
+    printf '30.9\n' > "${vdir}/hist.final.2"
+    WORK="$vdir"
+    # a task row that died with exit 137 and was replaced turns the very
+    # same numbers into LEAK, never NO-LEAK or COULD-NOT-RUN
+    touch "${stubdir}/.caddydead"
+    vrc=0
+    vout="$(verdict 2>/dev/null)" || vrc=$?
+    if [ "$vrc" -eq 1 ] && printf '%s\n' "$vout" | grep -q '^RESULT: LEAK exit=1 .*deadTaskRows=1' \
+        && printf '%s\n' "$vout" | grep -q 'rate=.*logs/s pad=2048'; then :; else
+        err "a dead caddy task row must end LEAK with deadTaskRows=1 and name the rate and the pad (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+        bad=1
+    fi
+    rm -f "${stubdir}/.caddydead"
+    # a rate that passed the gate before the outage and is not met any more
+    # ends COULD-NOT-RUN, never NO-LEAK
+    rm -f "${stubdir}/.calls"
+    printf '%s\n' 3000 3000 3000 3000 3000 3000 3000 > "${stubdir}/.logsvalues"
+    vrc=0
+    vout="$(verdict 2>/dev/null)" || vrc=$?
+    if [ "$vrc" -eq 2 ] && printf '%s\n' "$vout" | grep -q '^RESULT: COULD-NOT-RUN exit=2 ' \
+        && printf '%s\n' "$vout" | grep -q 'rate=0logs/s pad=2048'; then :; else
+        err "a rate below the gate after the outage must end COULD-NOT-RUN naming the measured rate and the pad (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+        bad=1
+    fi
+    # with a load above the gate the same numbers are NO-LEAK, naming the
+    # rate the gate accepted and the pad
+    rm -f "${stubdir}/.calls"
+    printf '%s\n' 4990 5000 5200 5400 > "${stubdir}/.logsvalues"
+    vrc=0
+    vout="$(verdict 2>/dev/null)" || vrc=$?
+    if [ "$vrc" -eq 0 ] && printf '%s\n' "$vout" | grep -q '^RESULT: NO-LEAK exit=0 .*rate=200logs/s pad=2048'; then :; else
+        err "a good rate must end NO-LEAK naming the accepted rate and the pad (rc=${vrc}, output: $(printf '%s' "$vout" | tr '\n' ' '))"
+        bad=1
+    fi
+    WORK="$saved_work"
     rm -f "${stubdir}/.logsvalues" "${stubdir}/.calls"
     PATH="$saved_path"
     rm -rf "${stubdir:?}"
@@ -751,8 +865,6 @@ main() {
 
     start="$SECONDS"
     FAILED_THIS_PHASE=0
-LOAD_RATE=""      # the last rate a probe measured
-RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
     while [ $((SECONDS - start)) -lt "$OUTAGE_DURATION" ]; do
         sleep "$OUTAGE_SAMPLE_INTERVAL"
         if take_sample 'outage' "$((SECONDS - start))"; then
@@ -797,10 +909,16 @@ RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line
         err "the mock task ${otlp_task_new} received 0 logs in ${RECOVERY_WAIT}s after the outage (exports did not resume?)"
     fi
     FAILED_THIS_PHASE=0
-LOAD_RATE=""      # the last rate a probe measured
-RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
-    take_sample 'final' "$RECOVERY_WAIT" \
-        || fail_run 'the last measurement (after the endpoint returned) could not be taken'
+    if ! take_sample 'final' "$RECOVERY_WAIT"; then
+        # a caddy task killed for memory near the end is a leak, not a run
+        # that could not measure
+        local final_dead
+        final_dead="$(caddy_task_rows | dead_task_rows | grep -c . || true)"
+        if [ "$final_dead" -gt 0 ]; then
+            leak_run "the last measurement could not be taken and ${final_dead} caddy task row(s) not Running (a task killed for memory is a leak)"
+        fi
+        fail_run 'the last measurement (after the endpoint returned) could not be taken'
+    fi
 
     verdict
 }
