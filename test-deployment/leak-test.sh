@@ -64,7 +64,12 @@ FLAT_WINDOW="${FLAT_WINDOW:-6}"                  # consecutive samples that coun
 FLAT_TOLERANCE_MIB="${FLAT_TOLERANCE_MIB:-8}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-10}"
 LOAD_PROBE_SECONDS="${LOAD_PROBE_SECONDS:-15}"   # two mock readings this far apart
-MIN_LOG_RATE="${MIN_LOG_RATE:-100}"              # logs/s the mock must receive, both tasks
+MIN_LOG_RATE="${MIN_LOG_RATE:-200}"              # logs/s the mock must receive, both tasks: below the gate the
+                                                 # run ends COULD-NOT-RUN (exit 2), never NO-LEAK — with the
+                                                 # 2048-byte pad the writer without the fix crosses
+                                                 # LEAK_THRESHOLD_MIB from about 110-130 logs/s on, so 200 keeps
+                                                 # every passing run in the range where that writer cannot stay
+                                                 # under the threshold (see the table in the header)
 LOAD_PROBE_ATTEMPTS="${LOAD_PROBE_ATTEMPTS:-3}"  # a low reading is probed again, this many times at most
 LEAK_PAD_BYTES="${LEAK_PAD_BYTES:-2048}"         # bytes of pad in the loader's URLs (the compose file
                                                  # interpolates the same variable for the loader; the
@@ -90,6 +95,8 @@ RUNROOT=""
 WORK=""
 SAMPLES_LOG=""
 FAILED_THIS_PHASE=0
+LOAD_RATE=""      # the last rate a probe measured
+RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
 
 log() { printf '[leak-test] %s\n' "$*"; }
 err() { printf '[leak-test] ERROR: %s\n' "$*" >&2; }
@@ -310,9 +317,20 @@ numbers_so_far() {
 fail_run() { # could not run: exit 2, with every number the run did get
     err "$1"
     diagnostics
-    printf 'RESULT: COULD-NOT-RUN exit=2 — %s; %sfailedSamples=%s; mockLogsReceived=%s\n' \
-        "$1" "$(numbers_so_far)" "${FAILED_THIS_PHASE:-0}" "$(mock_logs_count || echo unknown)"
+    printf 'RESULT: COULD-NOT-RUN exit=2 — rate=%slogs/s pad=%s; %s; %sfailedSamples=%s; mockLogsReceived=%s\n' \
+        "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$1" "$(numbers_so_far)" \
+        "${FAILED_THIS_PHASE:-0}" "$(mock_logs_count || echo unknown)"
     exit 2
+}
+
+leak_run() { # a leak was shown: exit 1, with every number the run did get
+    err "$1"
+    diagnostics
+    printf 'RESULT: LEAK exit=1 — rate=%slogs/s pad=%s; %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
+        "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$1" "$(numbers_so_far)" \
+        "$(caddy_task_rows | dead_task_rows | grep -c . || true)" "${FAILED_THIS_PHASE:-0}" \
+        "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
+    exit 1
 }
 
 # ----------------------------------------------------------------- cleanup
@@ -589,9 +607,9 @@ STUB
     # still fail when the rate never reaches the minimum.
     local rc out
     rm -f "${stubdir}/.calls"
-    printf '%s\n' 1000 1050 2000 2100 > "${stubdir}/.logsvalues"
+    printf '%s\n' 1000 1050 2000 2500 > "${stubdir}/.logsvalues"
     LOAD_PROBE_SECONDS=1
-    MIN_LOG_RATE=100
+    MIN_LOG_RATE=200
     LOAD_PROBE_ATTEMPTS=2
     rc=0
     out="$(check_load_rate 2>&1)" || rc=$?
@@ -714,7 +732,7 @@ main() {
 
     log "phase 1/3: checking the load is high enough to show the leak (mock must see >= ${MIN_LOG_RATE} logs/s)"
     check_load_rate \
-        || fail_run "load too low to show the leak: the mock never received ${MIN_LOG_RATE} logs/s on ${LOAD_PROBE_ATTEMPTS} probes (are the loader loops running?)"
+        || fail_run "load too low to show the leak: the leak cannot be shown at ${LOAD_RATE:-no} logs/s (gate ${MIN_LOG_RATE} logs/s, ${LOAD_PROBE_ATTEMPTS} probes; are the loader loops running?)"
 
     log "phase 2/3: export outage — endpoint accepts and never answers (MOCK_HANG=1) for ${OUTAGE_DURATION}s"
     local otlp_task_before otlp_task_new
@@ -733,6 +751,8 @@ main() {
 
     start="$SECONDS"
     FAILED_THIS_PHASE=0
+LOAD_RATE=""      # the last rate a probe measured
+RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
     while [ $((SECONDS - start)) -lt "$OUTAGE_DURATION" ]; do
         sleep "$OUTAGE_SAMPLE_INTERVAL"
         if take_sample 'outage' "$((SECONDS - start))"; then
@@ -777,11 +797,22 @@ main() {
         err "the mock task ${otlp_task_new} received 0 logs in ${RECOVERY_WAIT}s after the outage (exports did not resume?)"
     fi
     FAILED_THIS_PHASE=0
+LOAD_RATE=""      # the last rate a probe measured
+RUN_RATE=""       # the reading of the last accepted gate probe (the RESULT line's rate=)
     take_sample 'final' "$RECOVERY_WAIT" \
         || fail_run 'the last measurement (after the endpoint returned) could not be taken'
 
-    # ------------------------------------------------------------ verdict
-    local dead_rows reasons='' rc=0 growth slot flat peak
+    verdict
+}
+
+# verdict — the outcome of the run, as the RESULT line. A caddy task that
+# was killed, replaced or is not running, or a growth beyond the threshold,
+# is LEAK; a load that no longer reaches the gate after the outage ends the
+# run COULD-NOT-RUN instead (that run's NO-LEAK claim would not be backed
+# by a load that can show the leak); only the rest is NO-LEAK. A function
+# (not inline in main) so the selftest can drive it with the stub docker.
+verdict() {
+    local dead_rows reasons='' rc=0 growth slot flat peak final_out=''
     dead_rows="$(caddy_task_rows | dead_task_rows | grep -c . || true)"
     if [ "$dead_rows" -gt 0 ]; then
         reasons="a caddy task was killed, replaced or is not running at the end (${dead_rows} task row(s) not Running; see the task rows above); "
@@ -799,7 +830,6 @@ main() {
     done
 
     diagnostics
-    local final_out=''
     for f in "${WORK}"/hist.flat.*; do
         [ -e "$f" ] || continue
         slot="${f##*.}"
@@ -807,11 +837,15 @@ main() {
     done
     if [ -n "$reasons" ]; then
         rc=1
-        printf 'RESULT: LEAK exit=1 — %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
-            "$reasons" "$(numbers_so_far)" "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
+        printf 'RESULT: LEAK exit=1 — rate=%slogs/s pad=%s; %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
+            "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$reasons" "$(numbers_so_far)" \
+            "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
+    elif ! check_load_rate; then
+        fail_run "load too low to claim no leak after the outage: the leak cannot be shown at ${LOAD_RATE:-no} logs/s (gate ${MIN_LOG_RATE} logs/s, ${LOAD_PROBE_ATTEMPTS} probes)"
     else
-        printf 'RESULT: NO-LEAK exit=0 — caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
-            "$(numbers_so_far)" "${final_out}" "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
+        printf 'RESULT: NO-LEAK exit=0 — rate=%slogs/s pad=%s; caddy memory stayed bounded: %s%sdeadTaskRows=%s; failedSamples=%s; mockLogsAfterOutage=%s mockTask=%s\n' \
+            "${RUN_RATE:-${LOAD_RATE:-unknown}}" "$LEAK_PAD_BYTES" "$(numbers_so_far)" "$final_out" \
+            "$dead_rows" "$FAILED_THIS_PHASE" "${MOCK_LOGS_AFTER_OUTAGE:-unknown}" "${MOCK_TASK_AFTER:-none}"
     fi
     exit "$rc"
 }
@@ -868,9 +902,11 @@ check_load_rate() {
             continue
         fi
         rate="$(awk -v a="$logs_b" -v b="$logs_a" -v s="$LOAD_PROBE_SECONDS" 'BEGIN { printf "%.0f", (a - b) / s }')"
+        LOAD_RATE="$rate"
         log "load: the mock received ${rate} logs/s (${logs_b} - ${logs_a} over ${LOAD_PROBE_SECONDS}s, probe ${attempt} of ${LOAD_PROBE_ATTEMPTS})"
         if awk -v r="$rate" -v m="$MIN_LOG_RATE" 'BEGIN { exit !(r >= m) }'; then
             ok=1
+            RUN_RATE="$rate"
             break
         fi
     done
