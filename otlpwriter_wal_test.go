@@ -399,7 +399,12 @@ func TestCloseDuringWALReplayReturnsPromptly(t *testing.T) {
 // exported twice, and every record of the WAL and of the new entries must be
 // exported exactly once.
 func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
-	h := &slowLeakHandler{leakOTLPHandler: newLeakHandler(endpointAnswers), delay: 100 * time.Millisecond}
+	// A short answer delay: with the count bound below the totals (see
+	// MaxBatchSize below), nothing pins the replay at a full batch any more,
+	// so the replay streams the whole file in a few hundred milliseconds -
+	// the first export must answer, and the concurrent writes land, well
+	// inside that window.
+	h := &slowLeakHandler{leakOTLPHandler: newLeakHandler(endpointAnswers), delay: 20 * time.Millisecond}
 	_, addr := createSlowLeakServer(t, h)
 	walPath := filepath.Join(t.TempDir(), "wal")
 
@@ -423,6 +428,14 @@ func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
 		w.MaxRetries = 3
 		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
 		w.Timeout = caddy.Duration(2 * time.Second)
+		// The waiting batch must never meet a retention bound while the
+		// concurrent writes arrive, or the Write path drops them
+		// (max_batch_size_exceeded). The count bound sits above the totals:
+		// the replay plus the fresh entries are 20300 records. The byte
+		// bound cannot be met either: the whole run holds at most
+		// 20000*1452 + 300*7572 = 31311772 bytes (recordHeapBytes), under
+		// the 32 MiB cap, whatever the scheduling.
+		w.MaxBatchSize = 30000
 	})
 	wr, err := w.OpenWriter()
 	require.NoError(t, err)
