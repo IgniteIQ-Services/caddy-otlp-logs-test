@@ -484,6 +484,64 @@ selftest() {
         | dead_task_rows | grep -c . || true)"
     [ "$dead" -eq 1 ] || { err "a Failed task row was not counted (got $dead)"; bad=1; }
 
+    log "selftest: a container's stderr reaches the greps (stub docker)"
+    # The real service-logs command writes a container's stderr lines on
+    # its own stderr and its stdout lines on stdout: the mock's [OTLP]
+    # lines (among them the MOCK_HANG=1 startup line, printed with
+    # log.Println) and the loader's wget errors are stderr, the mock's
+    # [STATS] are stdout. A script line that drops that stream never sees
+    # the outage confirmed and counts no loader failure. The stub below
+    # replays recorded lines of a real run on the streams the real command
+    # uses; with the stream dropped both checks below fail.
+    local stubdir saved_path diag got
+    stubdir="$(mktemp -d "${TMPDIR:-/tmp}/leak-test-stub.XXXXXX")"
+    cat >"${stubdir}/docker" <<'STUB'
+#!/usr/bin/env bash
+# A stub of docker for the selftest. It does what the real command does
+# for the stream that matters: a container's stderr lines come out of the
+# command's own stderr, its stdout lines out of stdout.
+set -u
+if [ "${1:-}" = service ] && [ "${2:-}" = ps ]; then exit 0; fi
+if [ "${1:-}" != service ] || [ "${2:-}" != logs ]; then exit 0; fi
+svc="${@: -1}"
+case "$svc" in
+otlpleaktest_otlp-server)
+    printf '%s\n' \
+        'otlpleaktest_otlp-server.1.stubold00@docker-desktop    | [STATS] Requests: 12 | Logs: 9 | Errors: 0 | Last: 11:58:01 | Rate: 0.08 req/s'
+    printf '%s\n' \
+        'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [OTLP] Mock OTLP server listening on :4317' \
+        'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [OTLP] MOCK_HANG=1: accepting connections and never answering' >&2
+    printf '%s\n' \
+        'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [STATS] Requests: 1234 | Logs: 1187 | Errors: 0 | Last: 12:04:05 | Rate: 1.20 req/s'
+    ;;
+otlpleaktest_loader)
+    printf '%s\n' \
+        "otlpleaktest_loader.1.stubload01@docker-desktop    | wget: bad address 'caddy:80'" \
+        "otlpleaktest_loader.1.stubload01@docker-desktop    | wget: bad address 'caddy:80'" >&2
+    ;;
+esac
+exit 0
+STUB
+    chmod +x "${stubdir}/docker"
+    saved_path="$PATH"
+    PATH="${stubdir}:${PATH}"
+    if confirm_outage stubotlp01; then :; else
+        err 'confirm_outage found no MOCK_HANG=1 startup line of the stub mock task: the line is a container stderr line, and it reaches the grep only when the stream is kept'
+        bad=1
+    fi
+    got="$(mock_logs_count_of_task stubotlp01)"
+    [ "$got" = 1187 ] \
+        || { err "the mock's [STATS] count of the stub task read as '${got:-none}', want 1187"; bad=1; }
+    DEPLOYED=1
+    OUTAGE_SINCE='2026-12-15T12:00:00Z'
+    MOCK_TASK_AFTER=stubotlp01
+    diag="$(diagnostics 2>&1)"
+    got="$(printf '%s\n' "$diag" | sed -n 's/.*loaderFailuresSinceOutage=\([0-9]*\).*/\1/p')"
+    awk -v v="${got:-0}" 'BEGIN { exit !(v > 0) }' \
+        || { err "loader failures since the outage counted as ${got:-none} from the stub's wget errors on the container stderr (must be above 0)"; bad=1; }
+    PATH="$saved_path"
+    rm -rf "${stubdir:?}"
+
     if [ "$bad" -eq 0 ]; then
         log 'selftest: ok'
         exit 0
@@ -492,14 +550,13 @@ selftest() {
     exit 2
 }
 
-if [ "${1:-}" = 'selftest' ]; then
-    # No Docker, no trap: the selftest only checks the script itself.
-    selftest
+if [ "${1:-}" != 'selftest' ]; then
+    # No trap for the selftest (nothing was deployed): these are for a real
+    # run, whose stack must come down on every exit path.
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 fi
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 # ------------------------------------------------------------------- main
 
@@ -753,4 +810,11 @@ confirm_outage() {
     return 1
 }
 
-main
+if [ "${1:-}" = 'selftest' ]; then
+    # No Docker, no trap: the selftest only checks the script itself. It is
+    # dispatched here, after the last function definition, so that it can
+    # exercise any function of this script (confirm_outage included).
+    selftest
+else
+    main
+fi

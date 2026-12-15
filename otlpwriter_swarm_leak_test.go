@@ -155,17 +155,12 @@ func TestSwarmLeakScriptInvariants(t *testing.T) {
 	require.Contains(t, script, "trap cleanup EXIT", "the script must clean up on every exit path")
 }
 
-// TestSwarmLeakScriptDockerBuildPathsAreAbsolute: the script builds its
-// images from its own copy of the checkout under a mktemp run root, and its
-// usage says to start it from test-deployment/; a build path relative to
-// the working directory then fails outright (`ERROR: failed to build:
-// resolve : lstat test-deployment: no such file or directory`, exit 2, no
-// stack left behind), so every `docker build -f` must name an absolute path.
-func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
+// scriptLogicalLines: the script with backslash-continued commands joined
+// into one logical line each, so a check can see a whole docker invocation.
+func scriptLogicalLines(t *testing.T) []string {
+	t.Helper()
 	data, err := os.ReadFile(filepath.Join(swarmLeakTestDir, "leak-test.sh"))
 	require.NoError(t, err)
-
-	// join backslash-continued commands into logical lines first
 	var logical []string
 	var buf string
 	for _, line := range strings.Split(string(data), "\n") {
@@ -183,6 +178,17 @@ func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
 	if buf != "" {
 		logical = append(logical, buf)
 	}
+	return logical
+}
+
+// TestSwarmLeakScriptDockerBuildPathsAreAbsolute: the script builds its
+// images from its own copy of the checkout under a mktemp run root, and its
+// usage says to start it from test-deployment/; a build path relative to
+// the working directory then fails outright (`ERROR: failed to build:
+// resolve : lstat test-deployment: no such file or directory`, exit 2, no
+// stack left behind), so every `docker build -f` must name an absolute path.
+func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
+	logical := scriptLogicalLines(t)
 
 	builds := 0
 	for _, cmd := range logical {
@@ -201,7 +207,7 @@ func TestSwarmLeakScriptDockerBuildPathsAreAbsolute(t *testing.T) {
 		}
 	}
 	require.Greater(t, builds, 0, "the script no longer builds its images")
-	require.Contains(t, string(data), `-f "${RUNROOT}/tree/test-deployment/Dockerfile"`,
+	require.Contains(t, strings.Join(logical, "\n"), `-f "${RUNROOT}/tree/test-deployment/Dockerfile"`,
 		"the caddy image must be built from the checkout copy's Dockerfile, by its absolute path")
 }
 
@@ -249,4 +255,31 @@ func TestSwarmLeakScriptSelftest(t *testing.T) {
 	out, err = selftest.CombinedOutput()
 	require.NoError(t, err, "./leak-test.sh selftest failed: %s", out)
 	require.Contains(t, string(out), "selftest: ok")
+}
+
+// TestSwarmLeakScriptServiceLogsReadStderr: `docker service logs` writes a
+// container's stderr lines on its own stderr and its stdout lines on
+// stdout. The mock's MOCK_HANG=1 startup line (log.Println) and the
+// loader's wget errors are stderr, so a service-logs command that drops
+// that stream (2>/dev/null) throws away exactly the lines the script
+// greps for: the outage is never confirmed and no loader failure is ever
+// counted, and both Docker runs of the test ended COULD-NOT-RUN for that
+// reason. Every service-logs command must merge the streams into the pipe
+// it reads instead.
+func TestSwarmLeakScriptServiceLogsReadStderr(t *testing.T) {
+	sites := 0
+	for _, cmd := range scriptLogicalLines(t) {
+		if strings.HasPrefix(strings.TrimLeft(cmd, " \t"), "#") {
+			continue // a comment may name the command; only commands are checked
+		}
+		if !strings.Contains(cmd, "docker service logs") {
+			continue
+		}
+		sites++
+		require.NotContains(t, cmd, "2>/dev/null",
+			"a docker service logs command drops docker's stderr: a container's stderr lines arrive there (the mock's MOCK_HANG=1 startup line, the loader's wget errors) and never reach the grep: %s", cmd)
+		require.Contains(t, cmd, "2>&1",
+			"a docker service logs command must merge docker's stderr into the stream the grep reads, or a container's stderr lines are lost to it: %s", cmd)
+	}
+	require.Greater(t, sites, 0, "the script no longer reads any service logs")
 }
