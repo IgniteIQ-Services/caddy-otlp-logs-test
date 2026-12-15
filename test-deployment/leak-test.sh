@@ -513,13 +513,24 @@ if [ "${1:-}" != service ] || [ "${2:-}" != logs ]; then exit 0; fi
 svc="${@: -1}"
 case "$svc" in
 otlpleaktest_otlp-server)
+    # with a .logsvalues file next to this stub, the [STATS] Logs value is
+    # that file's next line (one per call, the last repeats): a scripted
+    # count the load gate can be driven with. Without it, a fixed count.
+    d="$(dirname "$0")"
+    n=1187
+    if [ -f "${d}/.logsvalues" ]; then
+        c="$(cat "${d}/.calls" 2>/dev/null || printf '0\n')"
+        c=$((c + 1))
+        printf '%s\n' "$c" > "${d}/.calls"
+        n="$(awk -v c="$c" 'NR <= c { n = $1 } END { print n + 0 }' "${d}/.logsvalues")"
+    fi
     printf '%s\n' \
-        'otlpleaktest_otlp-server.1.stubold00@docker-desktop    | [STATS] Requests: 12 | Logs: 9 | Errors: 0 | Last: 11:58:01 | Rate: 0.08 req/s'
+        "otlpleaktest_otlp-server.1.stubold00@docker-desktop    | [STATS] Requests: 12 | Logs: 9 | Errors: 0 | Last: 11:58:01 | Rate: 0.08 req/s"
     printf '%s\n' \
         'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [OTLP] Mock OTLP server listening on :4317' \
         'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [OTLP] MOCK_HANG=1: accepting connections and never answering' >&2
     printf '%s\n' \
-        'otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [STATS] Requests: 1234 | Logs: 1187 | Errors: 0 | Last: 12:04:05 | Rate: 1.20 req/s'
+        "otlpleaktest_otlp-server.1.stubotlp01@docker-desktop    | [STATS] Requests: 1234 | Logs: ${n} | Errors: 0 | Last: 12:04:05 | Rate: 1.20 req/s"
     ;;
 otlpleaktest_loader)
     printf '%s\n' \
@@ -546,6 +557,35 @@ STUB
     got="$(printf '%s\n' "$diag" | sed -n 's/.*loaderFailuresSinceOutage=\([0-9]*\).*/\1/p')"
     awk -v v="${got:-0}" 'BEGIN { exit !(v > 0) }' \
         || { err "loader failures since the outage counted as ${got:-none} from the stub's wget errors on the container stderr (must be above 0)"; bad=1; }
+    log 'selftest: the load gate probes again before giving up (stub docker)'
+    # A [STATS reading is only as fresh as the mock's last 10 s ticker, so
+    # the true window between two readings is 5 to 25 s while the rate
+    # divides by the probe length: one unlucky pair reads about half the
+    # true rate (a Docker run measured 98 logs/s at a true ~210 and the
+    # run ended COULD-NOT-RUN before the outage began). The gate must
+    # probe again and pass when a later probe reads the true rate, and
+    # still fail when the rate never reaches the minimum.
+    local rc out
+    rm -f "${stubdir}/.calls"
+    printf '%s\n' 1000 1050 2000 2100 > "${stubdir}/.logsvalues"
+    LOAD_PROBE_SECONDS=1
+    MIN_LOG_RATE=100
+    LOAD_PROBE_ATTEMPTS=2
+    rc=0
+    out="$(check_load_rate 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'probe 2 of 2'; then :; else
+        err "the load gate did not probe again on a low reading and pass (rc=${rc}, output: $(printf '%s' "$out" | tr '\n' ' '))"
+        bad=1
+    fi
+    rm -f "${stubdir}/.calls"
+    printf '%s\n' 3000 3000 3000 3000 > "${stubdir}/.logsvalues"
+    rc=0
+    out="$(check_load_rate 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'probe 2 of 2'; then :; else
+        err "a load that never reaches the minimum must fail the gate only after the last probe (rc=${rc}, output: $(printf '%s' "$out" | tr '\n' ' '))"
+        bad=1
+    fi
+    rm -f "${stubdir}/.logsvalues" "${stubdir}/.calls"
     PATH="$saved_path"
     rm -rf "${stubdir:?}"
 

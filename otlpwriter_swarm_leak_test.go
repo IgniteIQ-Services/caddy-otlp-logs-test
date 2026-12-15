@@ -153,6 +153,8 @@ func TestSwarmLeakScriptInvariants(t *testing.T) {
 	require.NotRegexp(t, `(?m)^\s*docker\b[^\n]*\bprune\b`, script,
 		"the script must never prune anything")
 	require.Contains(t, script, "trap cleanup EXIT", "the script must clean up on every exit path")
+	require.Contains(t, script, "LOAD_PROBE_ATTEMPTS",
+		"the load gate must probe more than once before failing the run: a [STATS] reading can be 10 s old, and one unlucky pair of readings reads about half the true rate")
 }
 
 // scriptLogicalLines: the script with backslash-continued commands joined
