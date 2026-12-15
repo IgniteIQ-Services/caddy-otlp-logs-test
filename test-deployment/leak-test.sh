@@ -580,7 +580,7 @@ main() {
     fi
 
     if docker stack ls --format '{{.Name}}' 2>/dev/null | grep -qx "$STACK_NAME"; then
-        fail_run "a stack named ${STACK_NAME} already exists; refusing to touch it"
+        fail_run "a stack named ${STACK_NAME} already exists; refusing to touch it (a run that was cut off left it: docker stack rm ${STACK_NAME} removes it)"
     fi
 
     # Build the two images from a copy of this checkout without .git:
