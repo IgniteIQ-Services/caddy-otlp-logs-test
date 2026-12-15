@@ -65,6 +65,7 @@ FLAT_TOLERANCE_MIB="${FLAT_TOLERANCE_MIB:-8}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-10}"
 LOAD_PROBE_SECONDS="${LOAD_PROBE_SECONDS:-15}"   # two mock readings this far apart
 MIN_LOG_RATE="${MIN_LOG_RATE:-100}"              # logs/s the mock must receive, both tasks
+LOAD_PROBE_ATTEMPTS="${LOAD_PROBE_ATTEMPTS:-3}"  # a low reading is probed again, this many times at most
 OUTAGE_DURATION="${OUTAGE_DURATION:-210}"        # seconds with the endpoint hanging
 OUTAGE_SAMPLE_INTERVAL="${OUTAGE_SAMPLE_INTERVAL:-15}"
 OTLP_CONVERGE_TIMEOUT="${OTLP_CONVERGE_TIMEOUT:-90}"
@@ -691,18 +692,8 @@ main() {
     done < "${WORK}/sample.now"
 
     log "phase 1/3: checking the load is high enough to show the leak (mock must see >= ${MIN_LOG_RATE} logs/s)"
-    local logs_a logs_b rate
-    logs_a="$(mock_logs_count)"
-    sleep "$LOAD_PROBE_SECONDS"
-    logs_b="$(mock_logs_count)"
-    if [ -n "$logs_a" ] && [ -n "$logs_b" ]; then
-        rate="$(awk -v a="$logs_b" -v b="$logs_a" -v s="$LOAD_PROBE_SECONDS" 'BEGIN { printf "%.0f", (a - b) / s }')"
-        log "load: the mock received ${rate} logs/s (${logs_b} - ${logs_a} over ${LOAD_PROBE_SECONDS}s)"
-        awk -v r="$rate" -v m="$MIN_LOG_RATE" 'BEGIN { exit !(r >= m) }' \
-            || fail_run "load too low to show the leak: ${rate} logs/s < ${MIN_LOG_RATE} logs/s (are the loader loops running?)"
-    else
-        fail_run 'could not read the mock server log count ([STATS] line missing)'
-    fi
+    check_load_rate \
+        || fail_run "load too low to show the leak: the mock never received ${MIN_LOG_RATE} logs/s on ${LOAD_PROBE_ATTEMPTS} probes (are the loader loops running?)"
 
     log "phase 2/3: export outage — endpoint accepts and never answers (MOCK_HANG=1) for ${OUTAGE_DURATION}s"
     local otlp_task_before otlp_task_new
@@ -833,6 +824,40 @@ wait_otlp_task_new() {
         sleep 3
     done
     return 1
+}
+
+# check_load_rate — the load gate of phase 1: the mock must receive at
+# least MIN_LOG_RATE logs/s over one LOAD_PROBE_SECONDS probe. The mock
+# prints [STATS] only every 10 s, so a reading can be that old: the true
+# window between two readings is anywhere from half to well over the probe
+# length while the rate divides by LOAD_PROBE_SECONDS, and one unlucky pair
+# reads about half the true rate (a Docker run measured 98 logs/s at a true
+# rate of about 210 and ended COULD-NOT-RUN before the outage ever began);
+# the loader also ramps up from its start. A low or unreadable probe is
+# therefore probed again, at most LOAD_PROBE_ATTEMPTS times. Returns 1
+# (after its err lines) only when no probe reached the minimum.
+check_load_rate() {
+    local logs_a logs_b rate attempt ok=0
+    for attempt in $(seq 1 "$LOAD_PROBE_ATTEMPTS"); do
+        logs_a="$(mock_logs_count)"
+        sleep "$LOAD_PROBE_SECONDS"
+        logs_b="$(mock_logs_count)"
+        if [ -z "$logs_a" ] || [ -z "$logs_b" ]; then
+            err "could not read the mock server log count ([STATS] line missing, probe ${attempt} of ${LOAD_PROBE_ATTEMPTS})"
+            continue
+        fi
+        rate="$(awk -v a="$logs_b" -v b="$logs_a" -v s="$LOAD_PROBE_SECONDS" 'BEGIN { printf "%.0f", (a - b) / s }')"
+        log "load: the mock received ${rate} logs/s (${logs_b} - ${logs_a} over ${LOAD_PROBE_SECONDS}s, probe ${attempt} of ${LOAD_PROBE_ATTEMPTS})"
+        if awk -v r="$rate" -v m="$MIN_LOG_RATE" 'BEGIN { exit !(r >= m) }'; then
+            ok=1
+            break
+        fi
+    done
+    if [ "$ok" -ne 1 ]; then
+        err "load too low to show the leak: ${rate:-no} logs/s < ${MIN_LOG_RATE} logs/s on ${LOAD_PROBE_ATTEMPTS} probes"
+        return 1
+    fi
+    return 0
 }
 
 # confirm_outage <task-id> — the running mock task itself must say it hangs:
