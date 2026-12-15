@@ -391,3 +391,68 @@ func TestCloseDuringWALReplayReturnsPromptly(t *testing.T) {
 		t.Errorf("goroutines after Close during replay: %d before, %d after", g0, g)
 	}
 }
+
+// TestWALReplayStopsAtTheFrontierWrittenDuringReplay: entries written while
+// a large WAL is still replaying belong to this run - the Write path adds
+// them to the batch itself, so replaying past the frontier (the file size
+// when the writer opened) would export them twice. No request_id may be
+// exported twice, and every record of the WAL and of the new entries must be
+// exported exactly once.
+func TestWALReplayStopsAtTheFrontierWrittenDuringReplay(t *testing.T) {
+	h := &slowLeakHandler{leakOTLPHandler: newLeakHandler(endpointAnswers), delay: 100 * time.Millisecond}
+	_, addr := createSlowLeakServer(t, h)
+	walPath := filepath.Join(t.TempDir(), "wal")
+
+	// Small records, so the retention bound holds the whole replay plus the
+	// concurrent writes without dropping anything: nothing may be dropped
+	// here, the assertion is on what is exported.
+	const walCount = 20000
+	f, err := os.Create(walPath)
+	require.NoError(t, err)
+	bw := bufio.NewWriterSize(f, 1<<20)
+	for i := 0; i < walCount; i++ {
+		bw.WriteString(walRecordLine(fmt.Sprintf("wal-%06d", i), 0))
+		bw.WriteByte('\n')
+	}
+	require.NoError(t, bw.Flush())
+	require.NoError(t, f.Close())
+
+	w := leakTestWriter(t, addr, walPath, func(w *OTLPWriter) {
+		w.BatchSize = 100
+		w.BatchTimeout = caddy.Duration(100 * time.Millisecond)
+		w.MaxRetries = 3
+		w.RetryDelay = caddy.Duration(20 * time.Millisecond)
+		w.Timeout = caddy.Duration(2 * time.Second)
+	})
+	wr, err := w.OpenWriter()
+	require.NoError(t, err)
+
+	// Wait until the replay is streaming out (an export has happened) but
+	// the WAL is far from fully exported, then write new entries while it
+	// runs: they land in the WAL beyond the frontier and in the batch via
+	// the Write path.
+	waitFor(t, 30*time.Second, func() bool {
+		total, _, _, _ := h.stats()
+		return total >= 1
+	}, "the replaying WAL never began to export")
+	if total, _, _, _ := h.stats(); total >= walCount {
+		t.Fatal("the WAL was fully exported before any concurrent write; the test did not exercise the replay window")
+	}
+	const fresh = 300
+	for i := 0; i < fresh; i++ {
+		_, b := sizedEntry(0)
+		_, err := wr.Write(b)
+		require.NoError(t, err)
+	}
+
+	waitFor(t, 60*time.Second, func() bool {
+		total, unique, _, _ := h.stats()
+		return total == walCount+fresh && unique == walCount+fresh
+	}, "the WAL and the concurrent entries were not all exported exactly once")
+	require.NoError(t, wr.Close())
+
+	total, unique, dupes, _ := h.stats()
+	require.Equal(t, walCount+fresh, total, "every WAL record and every concurrent entry must be exported")
+	require.Equal(t, walCount+fresh, unique, "every record must be exported exactly once")
+	require.Zero(t, dupes, "entries written during the replay must not be exported twice (the replay frontier)")
+}
