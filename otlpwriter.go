@@ -3,6 +3,7 @@ package otlplogs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"bytes"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +23,11 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -36,7 +35,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -937,6 +937,13 @@ func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	defer span.End()
 
 	var lastErr error
+	// sent is the number of records this send has resolved: confirmed by
+	// the endpoint, or dropped here because no request could carry them.
+	// Every later attempt resumes at batch[sent] - a chunk the endpoint
+	// confirmed is never sent again. A chunk whose call failed without an
+	// answer (deadline, cancellation, connection lost) may have reached the
+	// endpoint; delivering it again is at-least-once, by design.
+	sent := 0
 
 	for attempt := 0; attempt <= ow.config.MaxRetries; attempt++ {
 		if attempt > 0 {
@@ -958,16 +965,17 @@ func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
-				ow.warnf("batch send abandoned, %d records left to the WAL: %v", len(batch), ctx.Err())
+				ow.warnf("batch send abandoned, %d records left to the WAL: %v", len(batch)-sent, ctx.Err())
 				span.SetStatus(codes.Error, ctx.Err().Error())
 				return
 			}
 		}
 
-		err := ow.sendBatch(ctx, batch)
+		n, err := ow.sendBatch(ctx, batch[sent:])
+		sent += n
 
 		if err == nil {
-			ow.debugf("successfully sent batch of %d logs", len(batch))
+			ow.debugf("successfully sent batch of %d logs", len(batch)-sent+n)
 			span.SetStatus(codes.Ok, "batch sent successfully")
 			span.SetAttributes(attribute.Int("attempts", attempt+1))
 			return
@@ -997,17 +1005,28 @@ func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	// Hold the records for the next tick instead of dropping them: they
 	// are in the WAL, but nothing re-reads it before a restart, so
 	// releasing them here would lose records the endpoint never saw and
-	// nobody counted as dropped. Re-queuing exactly what this send took
-	// cannot push the retention bound over: while these bytes were
-	// inflight, the bound admitted no new records for them.
+	// nobody counted as dropped. Re-queuing exactly what this send could
+	// not resolve cannot push the retention bound over: while these bytes
+	// were inflight, the bound admitted no new records for them.
+	unsent := batch[sent:]
+	unsentBytes := 0
+	for _, r := range unsent {
+		unsentBytes += recordHeapBytes(r)
+	}
 	ow.mu.Lock()
-	ow.batch = append(batch, ow.batch...)
-	ow.batchBytes += batchBytes
+	ow.batch = append(unsent, ow.batch...)
+	ow.batchBytes += unsentBytes
 	ow.mu.Unlock()
 }
 
-// sendBatch sends the current batch over the network
-func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) error {
+// sendBatch sends batch over the network and returns the number of leading
+// records it resolved: those the endpoint confirmed in this call, plus any
+// dropped here because no request could ever carry them. A caller that
+// retries must resume after them - a chunk the endpoint confirmed is never
+// sent again. A chunk whose call failed without an answer (deadline,
+// cancellation, connection lost) may have reached the endpoint, so
+// delivering it again is at-least-once, by design.
+func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) (int, error) {
 	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatch",
 		trace.WithAttributes(
 			attribute.Int("batch.size", len(batch)),
@@ -1067,12 +1086,19 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 
 	// Send in chunks no larger than maxExportRequestBytes: a gRPC server
 	// rejects messages above 4 MiB by default, so one giant request was a
-	// guaranteed failure however often it was retried. At least one record
-	// goes into every chunk, so a chunk only ever exceeds the budget when a
-	// single record does.
+	// guaranteed failure however often it was retried. A record that alone
+	// exceeds the chunk budget can never pass such a server; it is dropped
+	// here (counted in otlp_logs_dropped_total with its own reason) and the
+	// batch goes on with the next record, so every request stays within the
+	// bound. The dropped record stays in the WAL like any dropped record.
 	chunkBudget := maxExportRequestBytes - 64*1024 // framing headroom
 	sent := 0
 	for sent < len(batch) {
+		if proto.Size(batch[sent]) > chunkBudget {
+			ow.noteDrop("record_exceeds_request_budget")
+			sent++
+			continue
+		}
 		end, size := sent, 0
 		for end < len(batch) {
 			recordSize := proto.Size(batch[end])
@@ -1117,7 +1143,7 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 		if err != nil {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
-			return err
+			return sent, err
 		}
 
 		// Record successful export
@@ -1147,7 +1173,7 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 	if !replaying {
 		ow.truncateWAL()
 	}
-	return nil
+	return sent, nil
 }
 
 // truncateWAL truncates the WAL after successful send
