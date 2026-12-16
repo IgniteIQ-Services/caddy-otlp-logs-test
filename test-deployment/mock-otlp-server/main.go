@@ -37,6 +37,16 @@ type MockOTLPServer struct {
 }
 
 func (s *MockOTLPServer) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	// Controlled outage for leak-test.sh: with MOCK_HANG=1 the server
+	// accepts the connection and never answers, so every export attempt
+	// runs into the writer's timeout instead of failing at once (leak-test.sh
+	// switches this on and off with `docker service update --env-add/--env-rm`).
+	// Deliberately before the counting: a hanging endpoint receives nothing.
+	if os.Getenv("MOCK_HANG") == "1" {
+		<-ctx.Done()
+		return nil, status.Error(codes.Unavailable, "hang")
+	}
+
 	s.requestCount.Add(1)
 	s.lastRequestTime.Store(time.Now().Unix())
 
@@ -135,7 +145,7 @@ func main() {
 	}
 
 	grpcServer := grpc.NewServer(
-		grpc.MaxRecvMsgSize(10*1024*1024), // 10MB
+		grpc.MaxRecvMsgSize(10 * 1024 * 1024), // 10MB
 	)
 	collectorlogspb.RegisterLogsServiceServer(grpcServer, server)
 
@@ -148,40 +158,45 @@ func main() {
 		}
 	}()
 
-	// Simulate various failure scenarios
-	go func() {
-		time.Sleep(30 * time.Second)
-		log.Println("[TEST] Starting failure scenario testing...")
+	// Simulate various failure scenarios, unless a harness drives the
+	// endpoint itself (leak-test.sh scales this service to inject its
+	// outage; the built-in scenarios would blur its measurements).
+	if os.Getenv("MOCK_DISABLE_SCENARIOS") != "1" {
+		// Simulate various failure scenarios
+		go func() {
+			time.Sleep(30 * time.Second)
+			log.Println("[TEST] Starting failure scenario testing...")
 
-		// Scenario 1: Random failures (10% failure rate)
-		log.Println("[TEST] Scenario 1: 10% random failures for 30s")
-		server.SetFailureRate(0.1)
-		time.Sleep(30 * time.Second)
-		server.SetFailureRate(0.0)
+			// Scenario 1: Random failures (10% failure rate)
+			log.Println("[TEST] Scenario 1: 10% random failures for 30s")
+			server.SetFailureRate(0.1)
+			time.Sleep(30 * time.Second)
+			server.SetFailureRate(0.0)
 
-		// Scenario 2: High latency
-		log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
-		server.SetResponseDelay(500 * time.Millisecond)
-		time.Sleep(30 * time.Second)
-		server.SetResponseDelay(0)
+			// Scenario 2: High latency
+			log.Println("[TEST] Scenario 2: 500ms response delay for 30s")
+			server.SetResponseDelay(500 * time.Millisecond)
+			time.Sleep(30 * time.Second)
+			server.SetResponseDelay(0)
 
-		// Scenario 3: Complete outage
-		log.Println("[TEST] Scenario 3: Complete outage for 30s")
-		server.SetOutage(true)
-		time.Sleep(30 * time.Second)
-		server.SetOutage(false)
-
-		// Scenario 4: Rapid cycling (simulates rolling updates)
-		log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
-		for i := 0; i < 12; i++ {
+			// Scenario 3: Complete outage
+			log.Println("[TEST] Scenario 3: Complete outage for 30s")
 			server.SetOutage(true)
-			time.Sleep(2 * time.Second)
+			time.Sleep(30 * time.Second)
 			server.SetOutage(false)
-			time.Sleep(3 * time.Second)
-		}
 
-		log.Println("[TEST] All failure scenarios complete - running normally")
-	}()
+			// Scenario 4: Rapid cycling (simulates rolling updates)
+			log.Println("[TEST] Scenario 4: Rapid outage cycling for 60s")
+			for i := 0; i < 12; i++ {
+				server.SetOutage(true)
+				time.Sleep(2 * time.Second)
+				server.SetOutage(false)
+				time.Sleep(3 * time.Second)
+			}
+
+			log.Println("[TEST] All failure scenarios complete - running normally")
+		}()
+	}
 
 	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -196,6 +211,9 @@ func main() {
 
 	log.Println("[OTLP] Mock OTLP server listening on :4317")
 	log.Println("[OTLP] Ready to receive logs")
+	if os.Getenv("MOCK_HANG") == "1" {
+		log.Println("[OTLP] MOCK_HANG=1: accepting connections and never answering")
+	}
 
 	if err := grpcServer.Serve(listener); err != nil {
 		log.Fatalf("Failed to serve: %v", err)

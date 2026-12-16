@@ -3,6 +3,7 @@ package otlplogs
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -26,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -33,7 +35,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -44,6 +47,102 @@ func init() {
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	))
+}
+
+// maxRetainedBytes caps the heap bytes retained for log records that have
+// been accepted but not yet exported: the batch being filled, the batch in
+// flight, and records taken from the WAL for replay. While an export outage
+// lasts, records are written to the WAL before they are offered to the
+// batch, so whatever this bound excludes still lives on disk; a record
+// beyond the bound is dropped from memory and counted in
+// otlp_logs_dropped_total with the reason max_retained_bytes_exceeded. This
+// is what keeps a writer through an outage at a flat footprint instead of
+// growing until the container limit kills it (the reported leak). It is an
+// internal constant on purpose: nothing process-wide is configurable here.
+const maxRetainedBytes = 32 << 20 // 32 MiB
+
+// maxExportRequestBytes caps a single Export request. A gRPC server rejects
+// messages above 4 MiB by default, so one giant batch became a guaranteed
+// ResourceExhausted at the collector however often it was retried.
+const maxExportRequestBytes = 4 << 20 // 4 MiB
+
+// finalFlushTimeout bounds the Close-time flush, so Close returns within
+// seconds even against an endpoint that accepts connections and never
+// answers; whatever is not sent by then stays in the WAL.
+const finalFlushTimeout = 2 * time.Second
+
+// dropWarnInterval rate-limits the drop warning: at the base every single
+// drop wrote its own warning line, which at swarm log rates flooded stderr
+// and allocated memory on its own.
+const dropWarnInterval = 10 * time.Second
+
+// recordHeapBytes estimates the heap bytes a LogRecord retains while it
+// waits for its export. It counts an estimate of every string, bytes value
+// and wrapper of the record, at any depth — a Caddy access-log entry keeps
+// its bulk in nested maps (request, request.headers), which toAttributes
+// builds as KvlistValue — so that the cap above bounds what the waiting
+// records really retain. Every string pays its bytes several times over
+// (headers, allocator size classes, the map it was parsed from), each
+// attribute its key and wrappers. It is an estimate of the record's own
+// retention, not a measure of the live heap: the bound it feeds caps the
+// records, while transient parse garbage and the request being marshalled
+// ride on top of it.
+func recordHeapBytes(r *logspb.LogRecord) int {
+	total := 512 // the record itself
+	if r == nil {
+		return total
+	}
+	total += 4 * (len(r.TraceId) + len(r.SpanId) + len(r.SeverityText) + len(r.EventName))
+	if r.Body != nil {
+		total += 256 // AnyValue wrapper
+		total += anyValueContentHeapBytes(r.Body)
+	}
+	for _, kv := range r.Attributes {
+		total += 384 + 4*len(kv.Key) // KeyValue + AnyValue wrappers
+		if kv.Value != nil {
+			total += anyValueContentHeapBytes(kv.Value)
+		}
+	}
+	return total
+}
+
+// anyValueContentHeapBytes estimates what one attribute value retains
+// besides its AnyValue wrapper: every string and bytes value pays its bytes
+// several times over; a KvlistValue pays per nested KeyValue by the same
+// rule as a top-level attribute; an ArrayValue pays per element like a
+// top-level value plus the element's wrapper.
+func anyValueContentHeapBytes(v *commonpb.AnyValue) int {
+	switch value := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return 4*len(value.StringValue) + 64
+	case *commonpb.AnyValue_BytesValue:
+		return 4*len(value.BytesValue) + 64
+	case *commonpb.AnyValue_KvlistValue:
+		if value.KvlistValue == nil {
+			return 0
+		}
+		total := 0
+		for _, kv := range value.KvlistValue.Values {
+			total += 384 + 4*len(kv.Key) // KeyValue + AnyValue wrappers
+			if kv.Value != nil {
+				total += anyValueContentHeapBytes(kv.Value)
+			}
+		}
+		return total
+	case *commonpb.AnyValue_ArrayValue:
+		if value.ArrayValue == nil {
+			return 0
+		}
+		total := 0
+		for _, el := range value.ArrayValue.Values {
+			total += 256 // element AnyValue wrapper
+			if el != nil {
+				total += anyValueContentHeapBytes(el)
+			}
+		}
+		return total
+	}
+	return 0
 }
 
 // OTLPWriter is an OTLP writer with WAL support for reliability
@@ -82,38 +181,65 @@ type OTLPWriter struct {
 	Debug bool `json:"debug,omitempty"`
 
 	writer *otlpWriter
+
+	// warnSink, when set, receives the writer's warnings instead of stderr.
+	// The writer's goroutines read it, so it must be set before OpenWriter
+	// starts them; a swap of os.Stderr around Close would race with warnf.
+	warnSink io.Writer
 }
 
 // otlpWriter handles the actual log writing with WAL
 type otlpWriter struct {
-	config       OTLPWriter
-	resource     *resourcepb.Resource
-	grpcConn     *grpc.ClientConn
-	grpcClient   collectorlogspb.LogsServiceClient
+	config     OTLPWriter
+	resource   *resourcepb.Resource
+	grpcConn   *grpc.ClientConn
+	grpcClient collectorlogspb.LogsServiceClient
 
 	// WAL
 	walFile   *os.File
 	walMu     sync.Mutex
 	walPath   string
 	walBroken bool // Track if WAL is in broken state
+	// replayMu guards the truncation handover between replayWAL and
+	// successful exports: replaying is set while replayWAL streams the file
+	// into the batch and pendingTruncate records that an export succeeded
+	// meanwhile - without the lock an export could set the flag after the
+	// replay had already looked, and nobody would truncate. The base
+	// truncated the whole file from under the replay.
+	replayMu        sync.Mutex
+	replaying       bool
+	pendingTruncate bool
 
 	// Batching
-	mu      sync.Mutex
-	batch   []*logspb.LogRecord
-	batchCh chan struct{}
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	closed  bool
+	mu            sync.Mutex
+	batch         []*logspb.LogRecord
+	batchBytes    int // estimated heap bytes retained by batch
+	inflightBytes int // estimated heap bytes retained by batches being sent
+	batchCh       chan struct{}
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	closed        bool
+	// sendCtx is cancelled as soon as Close starts, so an in-flight send
+	// (including its retry delays) cannot hold Close behind a full retry
+	// cycle against an endpoint that never answers.
+	sendCtx    context.Context
+	sendCancel context.CancelFunc
+
+	// Rate-limited drop warning state
+	dropMu       sync.Mutex
+	dropCount    int64
+	lastDropWarn time.Time
 
 	// Telemetry
-	tracer         trace.Tracer
-	meter          metric.Meter
-	logsExported   metric.Int64Counter
-	exportFailures metric.Int64Counter
-	exportDuration metric.Float64Histogram
-	batchSize      metric.Float64Histogram
-	droppedLogs    metric.Int64Counter
-	retryAttempts  metric.Int64Counter
+	tracer           trace.Tracer
+	meter            metric.Meter
+	logsExported     metric.Int64Counter
+	exportFailures   metric.Int64Counter
+	exportDuration   metric.Float64Histogram
+	batchSize        metric.Float64Histogram
+	droppedLogs      metric.Int64Counter
+	walReplaySkipped metric.Int64Counter
+	retryAttempts    metric.Int64Counter
 }
 
 // Interface guards
@@ -318,15 +444,26 @@ func (w *OTLPWriter) OpenWriter() (io.WriteCloser, error) {
 		return nil, fmt.Errorf("failed to initialize gRPC: %w", err)
 	}
 
+	// Sends live under a context Close can cancel; the WAL keeps whatever
+	// is abandoned mid-send.
+	ow.sendCtx, ow.sendCancel = context.WithCancel(context.Background())
+
 	// Start batch processor
 	ow.wg.Add(1)
 	go ow.processBatches()
 
-	// Replay WAL on startup - track with WaitGroup
+	// Replay WAL on startup - track with WaitGroup. The replay frontier is
+	// the file size right now, before this writer can accept any write:
+	// the Write path adds every new record to the batch itself, so
+	// replaying past the frontier would export new records twice.
+	replayLimit := int64(0)
+	if info, err := os.Stat(ow.walPath); err == nil {
+		replayLimit = info.Size()
+	}
 	ow.wg.Add(1)
 	go func() {
 		defer ow.wg.Done()
-		ow.replayWAL()
+		ow.replayWAL(replayLimit)
 	}()
 
 	return ow, nil
@@ -400,6 +537,14 @@ func (ow *otlpWriter) initTelemetry() {
 	)
 	if err != nil {
 		ow.debugf("failed to create dropped_logs metric: %v", err)
+	}
+	ow.walReplaySkipped, err = ow.meter.Int64Counter(
+		"otlp_logs_wal_replay_skipped_total",
+		metric.WithDescription("Number of WAL lines skipped during replay because they could not be decoded"),
+		metric.WithUnit("1"),
+	)
+	if err != nil {
+		ow.debugf("failed to create wal_replay_skipped metric: %v", err)
 	}
 
 	ow.retryAttempts, err = ow.meter.Int64Counter(
@@ -662,8 +807,11 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 		}
 	}
 
-	// Marshal record to JSON (simple format)
-	data, err := json.Marshal(record)
+	// One codec writes and reads the WAL: protojson, the same mapping the
+	// protobuf defines. (The base wrote encoding/json of the record, which
+	// its own replay could not decode back - oneof wrapper fields like
+	// body.Value are opaque to encoding/json - so every WAL line was lost.)
+	data, err := protojson.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -687,35 +835,81 @@ func (ow *otlpWriter) writeToWAL(record *logspb.LogRecord) error {
 	return nil
 }
 
-// addToBatch adds a record to the current batch
+// addToBatch adds a record to the current batch, dropping per policy when
+// the retention bounds are hit (the Write path: the record is already in the
+// WAL, so what is dropped from memory is recoverable from there — but only
+// until the next successful export truncates the whole file: records still
+// unreplayed are lost with it, the recorded truncateWAL residual).
 func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
+	ow.addRecord(record, false)
+}
+
+// addRecord offers a record to the batch and reports whether the record was
+// accepted. A record is always taken when nothing else is held, whatever its
+// size — a bound that rejected the very first record could never drain.
+// Beyond that, the count bound (max_batch_size) keeps its meaning and the
+// byte bound (maxRetainedBytes) caps the heap the waiting records retain:
+// with wait=false (the Write path) the record is dropped and counted; with
+// wait=true (the WAL replay path) nothing is dropped, the caller is told the
+// batch is full and retries with backpressure instead.
+func (ow *otlpWriter) addRecord(record *logspb.LogRecord, wait bool) bool {
+	size := recordHeapBytes(record)
+
 	ow.mu.Lock()
-	defer ow.mu.Unlock()
-
 	if ow.closed {
-		return
+		ow.mu.Unlock()
+		return true
 	}
-
-	// Prevent unbounded batch growth during network outages
-	if len(ow.batch) >= ow.config.MaxBatchSize {
-		ow.warnf("Batch size limit (%d) reached, dropping log to prevent memory exhaustion", ow.config.MaxBatchSize)
-		if ow.droppedLogs != nil {
-			ctx := context.Background()
-			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
-				attribute.String("reason", "max_batch_size_exceeded"),
-			))
+	held := len(ow.batch) > 0 || ow.inflightBytes > 0
+	if held {
+		if len(ow.batch) >= ow.config.MaxBatchSize {
+			ow.mu.Unlock()
+			if wait {
+				return false
+			}
+			ow.noteDrop("max_batch_size_exceeded")
+			return true
 		}
-		return
+		if ow.batchBytes+ow.inflightBytes+size > maxRetainedBytes {
+			ow.mu.Unlock()
+			if wait {
+				return false
+			}
+			ow.noteDrop("max_retained_bytes_exceeded")
+			return true
+		}
 	}
 
 	ow.batch = append(ow.batch, record)
+	ow.batchBytes += size
+	full := len(ow.batch) >= ow.config.BatchSize
+	ow.mu.Unlock()
 
 	// Trigger batch send if size threshold reached
-	if len(ow.batch) >= ow.config.BatchSize {
+	if full {
 		select {
 		case ow.batchCh <- struct{}{}:
 		default:
 		}
+	}
+	return true
+}
+
+// noteDrop counts a dropped record in otlp_logs_dropped_total and warns at
+// most once per dropWarnInterval: a leak-sized drop rate must not turn the
+// warning itself into a second leak.
+func (ow *otlpWriter) noteDrop(reason string) {
+	if ow.droppedLogs != nil {
+		ow.droppedLogs.Add(context.Background(), 1,
+			metric.WithAttributes(attribute.String("reason", reason)))
+	}
+	ow.dropMu.Lock()
+	defer ow.dropMu.Unlock()
+	ow.dropCount++
+	if time.Since(ow.lastDropWarn) >= dropWarnInterval {
+		ow.lastDropWarn = time.Now()
+		ow.warnf("dropped %d log records so far (last reason: %s); memory retained for waiting records is capped at %d bytes",
+			ow.dropCount, reason, maxRetainedBytes)
 	}
 }
 
@@ -727,20 +921,40 @@ func (ow *otlpWriter) processBatches() {
 	defer ticker.Stop()
 
 	for {
+		// Shutdown wins over any pending tick or signal: a buffered tick
+		// must not start another full retry cycle after Close.
+		select {
+		case <-ow.stopCh:
+			ow.finalFlush()
+			return
+		default:
+		}
+
 		select {
 		case <-ow.batchCh:
-			ow.sendBatchWithRetry()
+			ow.sendBatchWithRetry(ow.sendCtx)
 		case <-ticker.C:
-			ow.sendBatchWithRetry()
+			ow.sendBatchWithRetry(ow.sendCtx)
 		case <-ow.stopCh:
-			ow.sendBatchWithRetry() // Final flush
+			ow.finalFlush()
 			return
 		}
 	}
 }
 
-// sendBatchWithRetry sends a batch with retry logic
-func (ow *otlpWriter) sendBatchWithRetry() {
+// finalFlush drains what is left with a deadline: Close must return within
+// seconds even against an endpoint that accepts connections and never
+// answers; whatever is not sent stays in the WAL.
+func (ow *otlpWriter) finalFlush() {
+	flushCtx, cancel := context.WithTimeout(context.Background(), finalFlushTimeout)
+	defer cancel()
+	ow.sendBatchWithRetry(flushCtx)
+}
+
+// sendBatchWithRetry sends a batch with retry logic. The context bounds the
+// whole send: retry delays wait on it too, and when it is done (the final
+// flush deadline) the batch is abandoned where it stands - it is in the WAL.
+func (ow *otlpWriter) sendBatchWithRetry(ctx context.Context) {
 	ow.mu.Lock()
 	if len(ow.batch) == 0 {
 		ow.mu.Unlock()
@@ -748,10 +962,20 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 	}
 
 	batch := ow.batch
+	batchBytes := ow.batchBytes
 	ow.batch = nil
+	ow.batchBytes = 0
+	ow.inflightBytes += batchBytes
 	ow.mu.Unlock()
 
-	ctx := context.Background()
+	// The records of this batch stay held until the send finishes (or gives
+	// up); only then may the retention bound admit new records for them.
+	defer func() {
+		ow.mu.Lock()
+		ow.inflightBytes -= batchBytes
+		ow.mu.Unlock()
+	}()
+
 	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatchWithRetry",
 		trace.WithAttributes(
 			attribute.Int("batch.size", len(batch)),
@@ -761,6 +985,13 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 	defer span.End()
 
 	var lastErr error
+	// sent is the number of records this send has resolved: confirmed by
+	// the endpoint, or dropped here because no request could carry them.
+	// Every later attempt resumes at batch[sent] - a chunk the endpoint
+	// confirmed is never sent again. A chunk whose call failed without an
+	// answer (deadline, cancellation, connection lost) may have reached the
+	// endpoint; delivering it again is at-least-once, by design.
+	sent := 0
 
 	for attempt := 0; attempt <= ow.config.MaxRetries; attempt++ {
 		if attempt > 0 {
@@ -779,13 +1010,20 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 				attribute.Int("attempt", attempt),
 				attribute.String("delay", delay.String()),
 			))
-			time.Sleep(delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				ow.warnf("batch send abandoned, %d records left to the WAL: %v", len(batch)-sent, ctx.Err())
+				span.SetStatus(codes.Error, ctx.Err().Error())
+				return
+			}
 		}
 
-		err := ow.sendBatch(ctx, batch)
+		n, err := ow.sendBatch(ctx, batch[sent:])
+		sent += n
 
 		if err == nil {
-			ow.debugf("successfully sent batch of %d logs", len(batch))
+			ow.debugf("successfully sent batch of %d logs", len(batch)-sent+n)
 			span.SetStatus(codes.Ok, "batch sent successfully")
 			span.SetAttributes(attribute.Int("attempts", attempt+1))
 			return
@@ -811,10 +1049,32 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 	span.SetStatus(codes.Error, "max retries exceeded")
 	span.SetAttributes(attribute.Int("attempts", ow.config.MaxRetries+1))
 	ow.errorf("failed to send batch after %d attempts: %v", ow.config.MaxRetries+1, lastErr)
+
+	// Hold the records for the next tick instead of dropping them: they
+	// are in the WAL, but nothing re-reads it before a restart, so
+	// releasing them here would lose records the endpoint never saw and
+	// nobody counted as dropped. Re-queuing exactly what this send could
+	// not resolve cannot push the retention bound over: while these bytes
+	// were inflight, the bound admitted no new records for them.
+	unsent := batch[sent:]
+	unsentBytes := 0
+	for _, r := range unsent {
+		unsentBytes += recordHeapBytes(r)
+	}
+	ow.mu.Lock()
+	ow.batch = append(unsent, ow.batch...)
+	ow.batchBytes += unsentBytes
+	ow.mu.Unlock()
 }
 
-// sendBatch sends the current batch over the network
-func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) error {
+// sendBatch sends batch over the network and returns the number of leading
+// records it resolved: those the endpoint confirmed in this call, plus any
+// dropped here because no request could ever carry them. A caller that
+// retries must resume after them - a chunk the endpoint confirmed is never
+// sent again. A chunk whose call failed without an answer (deadline,
+// cancellation, connection lost) may have reached the endpoint, so
+// delivering it again is at-least-once, by design.
+func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) (int, error) {
 	ctx, span := ow.tracer.Start(ctx, "otlp.sendBatch",
 		trace.WithAttributes(
 			attribute.Int("batch.size", len(batch)),
@@ -872,57 +1132,96 @@ func (ow *otlpWriter) sendBatch(ctx context.Context, batch []*logspb.LogRecord) 
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(ow.config.Timeout))
 	defer cancel()
 
-	req := &collectorlogspb.ExportLogsServiceRequest{
-		ResourceLogs: []*logspb.ResourceLogs{
-			{
-				Resource: ow.resource,
-				ScopeLogs: []*logspb.ScopeLogs{
-					{
-						Scope: &commonpb.InstrumentationScope{
-							Name:    "caddy",
-							Version: "2.0.0",
+	// Send in chunks no larger than maxExportRequestBytes: a gRPC server
+	// rejects messages above 4 MiB by default, so one giant request was a
+	// guaranteed failure however often it was retried. A record that alone
+	// exceeds the chunk budget can never pass such a server; it is dropped
+	// here (counted in otlp_logs_dropped_total with its own reason) and the
+	// batch goes on with the next record, so every request stays within the
+	// bound. The dropped record stays in the WAL like any dropped record.
+	chunkBudget := maxExportRequestBytes - 64*1024 // framing headroom
+	sent := 0
+	for sent < len(batch) {
+		if proto.Size(batch[sent]) > chunkBudget {
+			ow.noteDrop("record_exceeds_request_budget")
+			sent++
+			continue
+		}
+		end, size := sent, 0
+		for end < len(batch) {
+			recordSize := proto.Size(batch[end])
+			if end > sent && size+recordSize > chunkBudget {
+				break
+			}
+			size += recordSize
+			end++
+		}
+
+		req := &collectorlogspb.ExportLogsServiceRequest{
+			ResourceLogs: []*logspb.ResourceLogs{
+				{
+					Resource: ow.resource,
+					ScopeLogs: []*logspb.ScopeLogs{
+						{
+							Scope: &commonpb.InstrumentationScope{
+								Name:    "caddy",
+								Version: "2.0.0",
+							},
+							LogRecords: batch[sent:end],
 						},
-						LogRecords: batch,
 					},
 				},
 			},
-		},
-	}
+		}
 
-	startTime := time.Now()
-	_, err := ow.grpcClient.Export(ctx, req)
-	duration := time.Since(startTime).Seconds()
+		startTime := time.Now()
+		_, err := ow.grpcClient.Export(ctx, req)
+		duration := time.Since(startTime).Seconds()
 
-	// Record export duration
-	if ow.exportDuration != nil {
-		ow.exportDuration.Record(ctx, duration,
-			metric.WithAttributes(
-				attribute.String("protocol", ow.config.Protocol),
-				attribute.Bool("success", err == nil),
-			),
-		)
-	}
+		// Record export duration
+		if ow.exportDuration != nil {
+			ow.exportDuration.Record(ctx, duration,
+				metric.WithAttributes(
+					attribute.String("protocol", ow.config.Protocol),
+					attribute.Bool("success", err == nil),
+				),
+			)
+		}
 
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return err
-	}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+			return sent, err
+		}
 
-	// Record successful export
-	if ow.logsExported != nil {
-		ow.logsExported.Add(ctx, int64(len(batch)),
-			metric.WithAttributes(
-				attribute.String("protocol", ow.config.Protocol),
-			),
-		)
+		// Record successful export
+		if ow.logsExported != nil {
+			ow.logsExported.Add(ctx, int64(end-sent),
+				metric.WithAttributes(
+					attribute.String("protocol", ow.config.Protocol),
+				),
+			)
+		}
+
+		sent = end
 	}
 
 	span.SetStatus(codes.Ok, "export successful")
 
-	// On success, truncate WAL
-	ow.truncateWAL()
-	return nil
+	// On success, truncate WAL - unless a replay is streaming the file into
+	// the batch: the file still holds lines not yet taken. The replay
+	// truncates once it has handed everything over. The handover is atomic
+	// under replayMu, so exactly one side truncates.
+	ow.replayMu.Lock()
+	replaying := ow.replaying
+	if replaying {
+		ow.pendingTruncate = true
+	}
+	ow.replayMu.Unlock()
+	if !replaying {
+		ow.truncateWAL()
+	}
+	return sent, nil
 }
 
 // truncateWAL truncates the WAL after successful send
@@ -963,8 +1262,13 @@ func (ow *otlpWriter) truncateWAL() {
 	ow.debugf("WAL truncated successfully")
 }
 
-// replayWAL replays unsent logs from the WAL
-func (ow *otlpWriter) replayWAL() {
+// replayWAL replays unsent logs from the WAL, streaming them through the
+// bounded batch: a WAL far larger than the retention bound never sits in
+// memory as a whole. A line the codec cannot decode is skipped and counted
+// in otlp_logs_wal_replay_skipped_total, with one warning for the whole
+// replay - that includes lines written by the encoding/json codec of the
+// base commit, which cannot be decoded and are reported, not replayed.
+func (ow *otlpWriter) replayWAL(replayLimit int64) {
 	// Check if we're shutting down
 	select {
 	case <-ow.stopCh:
@@ -983,10 +1287,38 @@ func (ow *otlpWriter) replayWAL() {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	var records []*logspb.LogRecord
+	if replayLimit == 0 {
+		return
+	}
 
-	for scanner.Scan() {
+	// While this runs, successful exports defer their truncation: the file
+	// still holds every line not yet taken into the batch.
+	ow.replayMu.Lock()
+	ow.replaying = true
+	ow.replayMu.Unlock()
+	defer func() {
+		ow.replayMu.Lock()
+		ow.replaying = false
+		truncate := ow.pendingTruncate
+		ow.pendingTruncate = false
+		ow.replayMu.Unlock()
+		if truncate {
+			ow.drainAndTruncate()
+		}
+	}()
+
+	// ReadBytes has no line-length limit (the base's bufio.Scanner stopped
+	// the whole replay at its default 64 KiB); lines as long as the WAL
+	// size limit itself survive.
+	reader := bufio.NewReader(f)
+	var skipped int
+	var consumed int64
+
+	for {
+		if consumed >= replayLimit {
+			break // reached the frontier: the rest belongs to this run
+		}
+
 		// Check for shutdown signal periodically
 		select {
 		case <-ow.stopCh:
@@ -995,35 +1327,66 @@ func (ow *otlpWriter) replayWAL() {
 		default:
 		}
 
-		var record logspb.LogRecord
-		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
-			continue // Skip invalid entries
+		line, readErr := reader.ReadBytes('\n')
+		consumed += int64(len(line))
+		if len(line) > 0 {
+			record := &logspb.LogRecord{}
+			if err := protojson.Unmarshal(bytes.TrimRight(line, "\r\n"), record); err != nil {
+				skipped++
+			} else {
+				// Backpressure, never a drop: a WAL record must not be lost
+				// to the memory bound. addRecord reports false while the
+				// batch is full; the space frees as exports drain it.
+				for !ow.addRecord(record, true) {
+					select {
+					case <-ow.stopCh:
+						ow.debugf("WAL replay aborted while the batch was full")
+						return
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+			}
 		}
-		records = append(records, &record)
+		if readErr != nil {
+			break // io.EOF (or a read error): nothing more to replay
+		}
 	}
 
-	if len(records) == 0 {
-		return
-	}
-
-	ow.infof("Replaying %d logs from WAL", len(records))
-
-	// Add replayed records to batch
-	for _, record := range records {
-		// Check for shutdown before each batch addition
-		select {
-		case <-ow.stopCh:
-			ow.debugf("WAL replay aborted during batch addition")
-			return
-		default:
+	if skipped > 0 {
+		if ow.walReplaySkipped != nil {
+			ow.walReplaySkipped.Add(context.Background(), int64(skipped),
+				metric.WithAttributes(attribute.String("reason", "undecodable_line")))
 		}
-		ow.addToBatch(record)
+		ow.warnf("WAL replay: skipped %d undecodable line(s); they cannot be exported", skipped)
 	}
 
 	// Trigger send
 	select {
 	case ow.batchCh <- struct{}{}:
 	default:
+	}
+
+}
+
+// drainAndTruncate waits until everything the replay took from the WAL has
+// left the writer, then truncates - so no record that still exists only in
+// the WAL is erased. (Residual, as at the base: the truncate empties the
+// whole file, so records dropped from memory during the replay are erased
+// here too.)
+func (ow *otlpWriter) drainAndTruncate() {
+	for {
+		ow.mu.Lock()
+		drained := len(ow.batch) == 0 && ow.inflightBytes == 0
+		ow.mu.Unlock()
+		if drained {
+			ow.truncateWAL()
+			return
+		}
+		select {
+		case <-ow.stopCh:
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
@@ -1037,8 +1400,12 @@ func (ow *otlpWriter) Close() error {
 	ow.closed = true
 	ow.mu.Unlock()
 
-	// Stop batch processor
+	// Stop batch processor; cancelling the send context first stops any
+	// in-flight export (and its retry delays) at once.
 	close(ow.stopCh)
+	if ow.sendCancel != nil {
+		ow.sendCancel()
+	}
 	ow.wg.Wait()
 
 	// Close batchCh to release resources (no more writes will happen after wg.Wait())
@@ -1084,6 +1451,10 @@ func (ow *otlpWriter) infof(format string, args ...interface{}) {
 }
 
 func (ow *otlpWriter) warnf(format string, args ...interface{}) {
+	if ow.config.warnSink != nil {
+		fmt.Fprintf(ow.config.warnSink, "[WARN OTLP] "+format+"\n", args...)
+		return
+	}
 	fmt.Fprintf(os.Stderr, "[WARN OTLP] "+format+"\n", args...)
 }
 
@@ -1130,6 +1501,35 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("invalid batch_size: %v", err)
 				}
 				w.BatchSize = size
+			case "max_batch_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_batch_size: %v", err)
+				}
+				w.MaxBatchSize = size
+			case "max_wal_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int64
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_wal_size: %v", err)
+				}
+				w.MaxWALSize = size
+			case "retry_delay":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid retry_delay duration: %v", err)
+				}
+				w.RetryDelay = caddy.Duration(dur)
 			case "batch_timeout":
 				if !d.NextArg() {
 					return d.ArgErr()
@@ -1159,7 +1559,20 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				w.MaxRetries = retries
 			case "insecure":
-				w.Insecure = true
+				// Optional true/false like the debug option; a bare
+				// `insecure` keeps its old meaning (true).
+				if d.NextArg() {
+					val := d.Val()
+					if val == "true" {
+						w.Insecure = true
+					} else if val == "false" {
+						w.Insecure = false
+					} else {
+						return d.Errf("insecure must be 'true' or 'false', got '%s'", val)
+					}
+				} else {
+					w.Insecure = true
+				}
 			case "compression":
 				if !d.NextArg() {
 					return d.ArgErr()
