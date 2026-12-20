@@ -510,6 +510,22 @@ max_batch_bytes 8388608
 Raise it only if your collector accepts larger single requests and your
 deployment memory limit has the headroom.
 
+To reproduce the swarm scenario end to end, run
+`test-deployment/e2e-swarm-memory.sh` on a Docker host: it brings up a
+two-node docker-in-docker swarm, deploys five memory-capped caddy replicas
+plus the mock OTLP collector, drives header-heavy keep-alive traffic through
+the collector's failure schedule, and then freezes the collector with
+`docker pause` so exports hang while logs keep arriving. It samples each
+replica's cgroup anonymous memory every 5 seconds into
+`proof-caddy-memory-on-swarm-<label>.csv` and exits 0 only when every
+replica stayed at or under 192 MB anonymous memory with no task restarts and
+each logged at least one new `Batch byte limit` line during the freeze; a
+restart, a kill, or memory over the limit exits 1, and an environment that
+could not exercise the scenario (setup failure, a pause that did not take,
+load or samples below threshold) exits 2 with the reasons. Durations, worker
+count, URI size and thresholds are tunable through `E2E_*` environment
+variables, and the whole stack is torn down on exit or interrupt.
+
 ## Differences from Previous Version
 
 If you're upgrading from the singleton/swarm version:
