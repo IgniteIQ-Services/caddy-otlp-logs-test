@@ -60,6 +60,9 @@ func TestUnmarshalCaddyfileAcceptsShippedDirectives(t *testing.T) {
 	if w.MaxWALSize != 104857600 {
 		t.Errorf("max_wal_size = %d, want 104857600", w.MaxWALSize)
 	}
+	if w.MaxBatchBytes != 8388608 {
+		t.Errorf("max_batch_bytes = %d, want 8388608", w.MaxBatchBytes)
+	}
 	if w.MaxRetries != 3 {
 		t.Errorf("max_retries = %d, want 3", w.MaxRetries)
 	}

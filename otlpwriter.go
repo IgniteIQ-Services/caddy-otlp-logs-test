@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/trace"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -33,7 +34,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func init() {
@@ -60,11 +61,12 @@ type OTLPWriter struct {
 	ResourceAttributes map[string]string `json:"resource_attributes,omitempty"`
 
 	// WAL configuration
-	WALPath      string         `json:"wal_path,omitempty"`
-	BatchSize    int            `json:"batch_size,omitempty"`
-	BatchTimeout caddy.Duration `json:"batch_timeout,omitempty"`
-	MaxBatchSize int            `json:"max_batch_size,omitempty"` // Maximum batch size to prevent unbounded growth
-	MaxWALSize   int64          `json:"max_wal_size,omitempty"`   // Maximum WAL file size in bytes (0 = unlimited)
+	WALPath       string         `json:"wal_path,omitempty"`
+	BatchSize     int            `json:"batch_size,omitempty"`
+	BatchTimeout  caddy.Duration `json:"batch_timeout,omitempty"`
+	MaxBatchSize  int            `json:"max_batch_size,omitempty"`  // Maximum batch size to prevent unbounded growth
+	MaxWALSize    int64          `json:"max_wal_size,omitempty"`    // Maximum WAL file size in bytes (0 = unlimited)
+	MaxBatchBytes int64          `json:"max_batch_bytes,omitempty"` // Maximum unsent batch bytes to bound memory during outages
 
 	// Retry configuration
 	MaxRetries int            `json:"max_retries,omitempty"`
@@ -86,10 +88,10 @@ type OTLPWriter struct {
 
 // otlpWriter handles the actual log writing with WAL
 type otlpWriter struct {
-	config       OTLPWriter
-	resource     *resourcepb.Resource
-	grpcConn     *grpc.ClientConn
-	grpcClient   collectorlogspb.LogsServiceClient
+	config     OTLPWriter
+	resource   *resourcepb.Resource
+	grpcConn   *grpc.ClientConn
+	grpcClient collectorlogspb.LogsServiceClient
 
 	// WAL
 	walFile   *os.File
@@ -98,12 +100,13 @@ type otlpWriter struct {
 	walBroken bool // Track if WAL is in broken state
 
 	// Batching
-	mu      sync.Mutex
-	batch   []*logspb.LogRecord
-	batchCh chan struct{}
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	closed  bool
+	mu         sync.Mutex
+	batch      []*logspb.LogRecord
+	batchBytes int64 // bytes (proto.Size) currently retained in batch
+	batchCh    chan struct{}
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	closed     bool
 
 	// Telemetry
 	tracer         trace.Tracer
@@ -193,6 +196,9 @@ func (w *OTLPWriter) Provision(ctx caddy.Context) error {
 	}
 	if w.MaxBatchSize == 0 {
 		w.MaxBatchSize = 10000 // Default: prevent unbounded growth during outages
+	}
+	if w.MaxBatchBytes == 0 {
+		w.MaxBatchBytes = 8 * 1024 * 1024 // Default: bound bytes retained during outages (a record-count cap alone does not bound memory)
 	}
 	if w.MaxWALSize == 0 {
 		w.MaxWALSize = 100 * 1024 * 1024 // Default: 100MB limit to prevent disk exhaustion
@@ -708,7 +714,25 @@ func (ow *otlpWriter) addToBatch(record *logspb.LogRecord) {
 		return
 	}
 
+	// Bound retained memory by bytes, too: a record-count cap says nothing
+	// about bytes, and access-log records can be tens of KB each (headers and
+	// URIs are logged in full). During a collector outage the count-capped
+	// batch used to retain up to MaxBatchSize x record bytes — hundreds of MB
+	// with large records — until the OOM killer reaped the instance.
+	size := int64(proto.Size(record))
+	if ow.batchBytes+size > ow.config.MaxBatchBytes {
+		ow.warnf("Batch byte limit (%d) reached, dropping log to prevent memory exhaustion", ow.config.MaxBatchBytes)
+		if ow.droppedLogs != nil {
+			ctx := context.Background()
+			ow.droppedLogs.Add(ctx, 1, metric.WithAttributes(
+				attribute.String("reason", "max_batch_bytes_exceeded"),
+			))
+		}
+		return
+	}
+
 	ow.batch = append(ow.batch, record)
+	ow.batchBytes += size
 
 	// Trigger batch send if size threshold reached
 	if len(ow.batch) >= ow.config.BatchSize {
@@ -749,6 +773,7 @@ func (ow *otlpWriter) sendBatchWithRetry() {
 
 	batch := ow.batch
 	ow.batch = nil
+	ow.batchBytes = 0
 	ow.mu.Unlock()
 
 	ctx := context.Background()
@@ -1158,8 +1183,58 @@ func (w *OTLPWriter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.Errf("invalid max_retries: %v", err)
 				}
 				w.MaxRetries = retries
+			case "retry_delay":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				dur, err := time.ParseDuration(d.Val())
+				if err != nil {
+					return d.Errf("invalid retry_delay duration: %v", err)
+				}
+				w.RetryDelay = caddy.Duration(dur)
+			case "max_batch_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_batch_size: %v", err)
+				}
+				w.MaxBatchSize = size
+			case "max_batch_bytes":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int64
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_batch_bytes: %v", err)
+				}
+				w.MaxBatchBytes = size
+			case "max_wal_size":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+				var size int64
+				_, err := fmt.Sscanf(d.Val(), "%d", &size)
+				if err != nil {
+					return d.Errf("invalid max_wal_size: %v", err)
+				}
+				w.MaxWALSize = size
 			case "insecure":
-				w.Insecure = true
+				if d.NextArg() {
+					val := d.Val()
+					if val == "true" {
+						w.Insecure = true
+					} else if val == "false" {
+						w.Insecure = false
+					} else {
+						return d.Errf("insecure must be 'true' or 'false', got '%s'", val)
+					}
+				} else {
+					w.Insecure = true
+				}
 			case "compression":
 				if !d.NextArg() {
 					return d.ArgErr()
