@@ -63,6 +63,9 @@ caddy run
             # Batching configuration
             batch_size 100
             batch_timeout 5s
+            # Bound memory retained while the collector is unreachable
+            max_batch_size 10000
+            max_batch_bytes 8388608
 
             # Retry configuration
             max_retries 3
@@ -113,6 +116,8 @@ caddy run
           "protocol": "grpc",
           "batch_size": 100,
           "batch_timeout": "5s",
+          "max_batch_size": 10000,
+          "max_batch_bytes": 8388608,
           "max_retries": 3,
           "retry_delay": "1s",
           "wal_path": "/var/lib/caddy/otlp-wal",
@@ -484,6 +489,42 @@ This indicates logs cannot be sent successfully. Check:
 4. Firewall rules
 
 The WAL will automatically truncate once logs are successfully sent.
+
+### Caddy instances growing to the container memory limit
+
+While the collector is unreachable, the writer keeps accepting logs and
+buffers them for export. The buffer is bounded twice: by record count
+(`max_batch_size`, default 10000) and by bytes (`max_batch_bytes`, default
+8388608 = 8 MiB). The byte bound matters because access-log records carry
+request headers and URIs in full, so records can be tens of KB each; a
+count-only cap lets the retained buffer reach hundreds of MB during an
+outage under header-heavy traffic, which can exhaust a container memory
+limit (e.g. 256M in a Docker Swarm deployment). When `max_batch_bytes` is
+reached, new logs are dropped (counted in `otlp_logs_dropped_total` with
+reason `max_batch_bytes_exceeded`) until exports succeed again:
+
+```caddyfile
+max_batch_bytes 8388608
+```
+
+Raise it only if your collector accepts larger single requests and your
+deployment memory limit has the headroom.
+
+To reproduce the swarm scenario end to end, run
+`test-deployment/e2e-swarm-memory.sh` on a Docker host: it brings up a
+two-node docker-in-docker swarm, deploys five memory-capped caddy replicas
+plus the mock OTLP collector, drives header-heavy keep-alive traffic through
+the collector's failure schedule, and then freezes the collector with
+`docker pause` so exports hang while logs keep arriving. It samples each
+replica's cgroup anonymous memory every 5 seconds into
+`proof-caddy-memory-on-swarm-<label>.csv` and exits 0 only when every
+replica stayed at or under 192 MB anonymous memory with no task restarts and
+each logged at least one new `Batch byte limit` line during the freeze; a
+restart, a kill, or memory over the limit exits 1, and an environment that
+could not exercise the scenario (setup failure, a pause that did not take,
+load or samples below threshold) exits 2 with the reasons. Durations, worker
+count, URI size and thresholds are tunable through `E2E_*` environment
+variables, and the whole stack is torn down on exit or interrupt.
 
 ## Differences from Previous Version
 
